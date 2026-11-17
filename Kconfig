@@ -1,0 +1,36 @@
+menu "MyBackground 组件配置"
+
+    config MAX_CONCURRENT_HANDSHAKES
+        int "同时持有 ssl_context 的最大连接数"
+        range 1 8
+        default 3
+        help
+            同时持有 ssl_context 的最大连接数过大时，受内存限制，后续的握手将失败
+
+    config TLS_MAX_CONNECTIONS
+        int "同时存活的 TLS 连接总数上限（含已握手完成的）"
+        range 1 8
+        default 3
+        help
+            握手槽位只约束'握手中'的并发，握手成功即释放；而每条连接常驻的
+            ssl_context(IN 16K + OUT 4K) + rx + tx 约 28KB，浏览器一次会开 6 条
+            不限总数可能会把堆打穿（表现为 ring buffer init failed / -0x008D）
+
+    config TLS_RX_CAPACITY
+        int "TLS RX 环形缓冲大小"
+        range 4096 10240
+        default 4096
+        help
+            TLS RX 环形缓冲大小，与 mbedTLS 的 IN/OUT_CONTENT_LEN 无关
+    
+    config TLS_TX_CAPACITY
+        int "TLS TX 环形缓冲大小"
+        range 4096 10240
+        default 4096
+        help
+            TLS TX 环形缓冲大小，与 mbedTLS 的 IN/OUT_CONTENT_LEN 无关
+
+    config PRINT_MYTLS_DEBUG_INFO
+        bool "打印My TLS组件调试信息"
+        default y
+endmenu

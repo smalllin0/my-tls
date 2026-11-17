@@ -1,0 +1,5 @@
+version: "0.0.1"
+description: 在 my-asynctcp 的 raw TCP 连接上叠加 TLS，为上层提供 HTTPS
+license: Apache-2.0
+dependencies:
+  idf: ">=6.1"
