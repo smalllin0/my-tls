@@ -1,199 +1,45 @@
-// my_tls.cc —— ESP-IDF 6.1 / mbedTLS 4.x / PSA Crypto
-//
-// 本版关键特性：
-//   1. 并发=1（信号量严格串行），TLS 峰值 ≈ 46KB，避免 -0x008D
-//   2. 移除 entropy/ctr_drbg，改用 PSA 隐式 RNG；Begin 显式 psa_crypto_init
-//   3. rx/tx 环形缓冲 loop+Drive，绝不静默丢密文
-//   4. close_notify 通过 allow_send 临时放行
-//   5. in_read 标志防止 OnData 回调里 Append 重入 ssl_write
-//   6. BioSend 分片，避免大记录被 AsyncConnection::Append 全有或全无卡死
-//   7. DrainTxLocked 区分 WANT_WRITE 与真实错误
-//   8. 握手完成后先 DrainTx 再回调，保证应用层字节序
-//   9. 引用计数延迟销毁，绝不 delete 正在被 mbedTLS 栈使用的对象
-//  10. Begin 失败可重试（FreeAll 幂等）
-//  11. rx/tx/plain 尺寸独立于 IN/OUT_CONTENT_LEN
+#include "my_tls.h"
 
-// 仅为了在日志里读出对端 alert 的类型（mbedtls_ssl_context::in_fatal_alert_type）。
-// 只影响本编译单元的宏展开，不改 ABI、不改结构体布局。
-#define MBEDTLS_ALLOW_PRIVATE_ACCESS
-
-#include "mbedtls/build_info.h"
-
-#include "mbedtls/ssl.h"
-#include "mbedtls/x509_crt.h"
-#include "mbedtls/pk.h"
+#include "tls_impl.h"         
+#include "tls_RecordEngine.h"  
+#include "tls_common.h"      
 
 #include "psa/crypto.h"
+#include "sdkconfig.h"
+
+#if defined(CONFIG_MBEDTLS_CERTIFICATE_BUNDLE)
+#include "esp_crt_bundle.h"   // 客户端默认 CA：IDF 内置根证书包
+#endif
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 
-#include "esp_timer.h"
-
-#include "my_tls.h"
-
-#include <algorithm>
-#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <mutex>
+#include <ctime>
+#include <memory>
 #include <new>
 
 #include "esp_log.h"
+#include "esp_timer.h"
+#include "esp_system.h"
+#include "esp_heap_caps.h"
 
 #define TAG "MyTls"
 
-namespace {
+// ------------------------------------------------------------
+// 全局错误串定义（声明见 tls_common.h）
+// ------------------------------------------------------------
+char last_error_info[64] = "ok";
 
-class ByteRing {
-public:
-    ByteRing() = default;
-    ~ByteRing() { free(buf_); }
-
-    bool Init(size_t cap) {
-        buf_ = static_cast<uint8_t*>(malloc(cap));
-        if (!buf_) return false;
-        cap_ = cap;
-        head_ = 0;
-        size_ = 0;
-        return true;
-    }
-
-    size_t Size() const { return size_; }
-    size_t Capacity() const { return cap_; }
-    bool   Empty() const { return size_ == 0; }
-
-    bool PushAll(const void* src, size_t n) {
-        if (!buf_ || n == 0) return n == 0;
-        if (n > cap_ - size_) return false;
-        Push(src, n);
-        return true;
-    }
-
-    size_t Push(const void* src, size_t n) {
-        if (!buf_ || n == 0) return 0;
-        size_t room = cap_ - size_;
-        if (n > room) n = room;
-        size_t tail = (head_ + size_) % cap_;
-        size_t first = std::min(n, cap_ - tail);
-        memcpy(buf_ + tail, src, first);
-        if (n > first) memcpy(buf_, static_cast<const uint8_t*>(src) + first, n - first);
-        size_ += n;
-        return n;
-    }
-
-    size_t Peek(void* dst, size_t n) const {
-        if (!buf_ || n == 0) return 0;
-        if (n > size_) n = size_;
-        size_t first = std::min(n, cap_ - head_);
-        memcpy(dst, buf_ + head_, first);
-        if (n > first) memcpy(static_cast<uint8_t*>(dst) + first, buf_, n - first);
-        return n;
-    }
-
-    void Drop(size_t n) {
-        if (n > size_) n = size_;
-        head_ = (head_ + n) % cap_;
-        size_ -= n;
-    }
-
-    size_t Pop(void* dst, size_t n) {
-        size_t got = Peek(dst, n);
-        Drop(got);
-        return got;
-    }
-
-private:
-    uint8_t* buf_{nullptr};
-    size_t   cap_{0};
-    size_t   head_{0};
-    size_t   size_{0};
-};
-
-char g_last_error[128] = "ok";
-
-void SetLastError(const char* what, int ret) {
-    snprintf(g_last_error, sizeof(g_last_error), "%s (mbedtls -0x%04X)", what, -ret);
+/// @brief 保存错误信息至last_error_info
+/// @param stage 错误发生阶段
+/// @param mbedtls_ret mbedtls套件错误码
+void SetLastError(const char* stage, int mbedtls_ret) {
+    snprintf(last_error_info, sizeof(last_error_info),
+             "%s (mbedtls -0x%04X)", stage, -mbedtls_ret);
 }
-
-// TLS alert description（RFC 8446 §6 / RFC 5246 §7.2），只用于排错日志
-const char* AlertName(unsigned char type) {
-    switch (type) {
-        case 0:   return "close_notify";
-        case 10:  return "unexpected_message";
-        case 20:  return "bad_record_mac";
-        case 21:  return "decryption_failed";
-        case 22:  return "record_overflow";
-        case 40:  return "handshake_failure";
-        case 42:  return "bad_certificate";
-        case 43:  return "unsupported_certificate";
-        case 44:  return "certificate_revoked";
-        case 45:  return "certificate_expired";
-        case 46:  return "certificate_unknown";
-        case 47:  return "illegal_parameter";
-        case 48:  return "unknown_ca";
-        case 49:  return "access_denied";
-        case 50:  return "decode_error";
-        case 51:  return "decrypt_error";
-        case 70:  return "protocol_version";
-        case 71:  return "insufficient_security";
-        case 80:  return "internal_error";
-        case 86:  return "inappropriate_fallback";
-        case 90:  return "user_canceled";
-        case 109: return "missing_extension";
-        case 110: return "unsupported_extension";
-        case 112: return "unrecognized_name";
-        default:  return "unknown";
-    }
-}
-
-constexpr err_t kErrAbrt = static_cast<err_t>(-1);
-
-// 单次交给 AsyncConnection::Append 的最大切片
-constexpr size_t kMaxAppendChunk = 1440;
-
-}  // namespace
-
-// ============================================================
-// TlsServer
-// ============================================================
-
-struct TlsServer::Impl {
-    mbedtls_ssl_config  conf;
-    mbedtls_x509_crt    cert;
-    mbedtls_pk_context  key;
-    SemaphoreHandle_t   handshake_sem{nullptr};
-    size_t              rx_cap{CONFIG_TLS_RX_CAPACITY};
-    size_t              tx_cap{CONFIG_TLS_TX_CAPACITY};
-    bool                ready{false};
-
-    /// 当前存活的 TLS 连接数（含已握手完成、正在传输的）。
-    /// 由 Accept 递增、TlsConnection 析构递减，Accept 在 TcpAccept 单线程
-    /// 里串行调用，因此计数本身不需要原子性，但析构可能发生在别的任务，
-    /// 所以用 atomic 更稳妥。
-    std::atomic<int>    live_conns{0};
-
-    void InitAll() {
-        mbedtls_ssl_config_init(&conf);
-        mbedtls_x509_crt_init(&cert);
-        mbedtls_pk_init(&key);
-    }
-
-    void FreeAll() {
-        mbedtls_ssl_config_free(&conf);   mbedtls_ssl_config_init(&conf);
-        mbedtls_x509_crt_free(&cert);     mbedtls_x509_crt_init(&cert);
-        mbedtls_pk_free(&key);            mbedtls_pk_init(&key);
-        ready = false;
-    }
-
-    void DestroySem() {
-        if (handshake_sem) {
-            vSemaphoreDelete(handshake_sem);
-            handshake_sem = nullptr;
-        }
-    }
-};
 
 TlsServer& TlsServer::GetInstance() {
     static TlsServer server;
@@ -201,16 +47,70 @@ TlsServer& TlsServer::GetInstance() {
 }
 
 TlsServer::TlsServer() : impl_(new (std::nothrow) Impl()) {
-    if (impl_) impl_->InitAll();
+    if (impl_) impl_->InitContexts();
 }
 
 TlsServer::~TlsServer() {
     if (impl_) {
-        impl_->FreeAll();
-        impl_->DestroySem();
+        impl_->FreeContexts();
+        impl_->DestroyHandshakeSlots();
         delete impl_;
         impl_ = nullptr;
     }
+}
+
+// ============================================================
+// 服务端 / 客户端共用的 Begin 前置
+// ============================================================
+
+/// @brief 两端的公共前置：容量检查、PSA 初始化、配置模板、握手闸门
+/// @param role        MBEDTLS_SSL_IS_SERVER / MBEDTLS_SSL_IS_CLIENT
+/// @param want_tx_cap 0 表示用默认值
+/// @param who         "server" / "client"，只用于日志
+/// @return false 时 core 已复位（FreeContexts），可以直接重试
+/// @note 差别只剩"谁来填证书"：服务端填 own_cert/own_key，客户端填 ca_chain
+///       加可选 own_cert（mTLS）。所以这一段两端一个字都不差。
+static bool CorePrepare(TlsCore& core, int role, size_t want_tx_cap, const char* who)
+{
+    const size_t tx_cap = want_tx_cap ? want_tx_cap : 1024 * CONFIG_MYTLS_TX_BUFFER_SIZE;
+
+    if (tx_cap < kMinTxCapacity) {
+        snprintf(last_error_info, sizeof(last_error_info),
+                 "tx capacity too small (tx=%u), min %u",
+                 static_cast<unsigned>(tx_cap), static_cast<unsigned>(kMinTxCapacity));
+        ESP_LOGE(TAG, "%s", last_error_info);
+        return false;
+    }
+
+    // mbedTLS 4.x：任何加密操作之前必须完成 PSA 初始化（幂等）
+    const psa_status_t psa_st = psa_crypto_init();
+    if (psa_st != PSA_SUCCESS) {
+        snprintf(last_error_info, sizeof(last_error_info),
+                 "psa_crypto_init failed (status=%d)", static_cast<int>(psa_st));
+        return false;
+    }
+
+    core.FreeContexts();
+
+    int ret = mbedtls_ssl_config_defaults(&core.ssl_conf, role,
+                                          MBEDTLS_SSL_TRANSPORT_STREAM,
+                                          MBEDTLS_SSL_PRESET_DEFAULT);
+    if (ret != 0) { SetLastError("ssl_config_defaults", ret); core.FreeContexts(); return false; }
+
+    // 并发握手许可信号量（幂等）
+    if (!core.handshake_slots) {
+        core.handshake_slots = xSemaphoreCreateCounting(CONFIG_MYTLS_MAX_HANDSHAKE_CONNS,
+                                                        CONFIG_MYTLS_MAX_HANDSHAKE_CONNS);
+        if (!core.handshake_slots) {
+            snprintf(last_error_info, sizeof(last_error_info), "xSemaphoreCreateCounting failed");
+            ESP_LOGE(TAG, "%s: %s", who, last_error_info);
+            core.FreeContexts();
+            return false;
+        }
+    }
+
+    core.tx_capacity = tx_cap;
+    return true;
 }
 
 bool TlsServer::Begin(const TlsServerConfig& cfg) {
@@ -218,55 +118,26 @@ bool TlsServer::Begin(const TlsServerConfig& cfg) {
     if (impl_->ready) return true;
 
     if (!cfg.cert_pem || !cfg.key_pem) {
-        snprintf(g_last_error, sizeof(g_last_error), "cert_pem/key_pem 为空");
+        snprintf(last_error_info, sizeof(last_error_info), "cert_pem/key_pem 为空");
         return false;
     }
 
-    size_t rx_cap = cfg.rx_capacity ? cfg.rx_capacity : CONFIG_TLS_RX_CAPACITY;
-    size_t tx_cap = cfg.tx_capacity ? cfg.tx_capacity : CONFIG_TLS_TX_CAPACITY;
+    if (!CorePrepare(*impl_, MBEDTLS_SSL_IS_SERVER, cfg.tx_capacity, "server")) return false;
 
-    // 只做合理性检查（防止 0 容量），不要求与 IN_CONTENT_LEN 挂钩。
-    // 理由：本组件的 rx 环由 FeedCipher 逐段喂给 mbedTLS，mbedTLS 自己的
-    // in_buf 才是完整记录缓冲；rx 只要 > 0 就能正确工作，容量大小只影响
-    // 分块次数（性能），不影响正确性。
-    if (rx_cap < 512 || tx_cap < 512) {
-        snprintf(g_last_error, sizeof(g_last_error),
-                 "rx/tx capacity too small (rx=%u tx=%u), min 512",
-                 static_cast<unsigned>(rx_cap),
-                 static_cast<unsigned>(tx_cap));
-        ESP_LOGE(TAG, "%s", g_last_error);
-        return false;
-    }
+    // 服务端不验客户端证书；要做 mTLS 时改这里 + 给 ca_chain
+    mbedtls_ssl_conf_authmode(&impl_->ssl_conf, MBEDTLS_SSL_VERIFY_NONE);
 
-    // mbedTLS 4.x：任何加密操作之前必须完成 PSA 初始化
-    psa_status_t psa_st = psa_crypto_init();
-    if (psa_st != PSA_SUCCESS) {
-        snprintf(g_last_error, sizeof(g_last_error),
-                 "psa_crypto_init failed (status=%d)", static_cast<int>(psa_st));
-        return false;
-    }
-
-    impl_->FreeAll();
-
-    int ret = mbedtls_ssl_config_defaults(&impl_->conf,
-                                          MBEDTLS_SSL_IS_SERVER,
-                                          MBEDTLS_SSL_TRANSPORT_STREAM,
-                                          MBEDTLS_SSL_PRESET_DEFAULT);
-    if (ret != 0) { SetLastError("ssl_config_defaults", ret); impl_->FreeAll(); return false; }
-
-    mbedtls_ssl_conf_authmode(&impl_->conf, MBEDTLS_SSL_VERIFY_NONE);
-
-    ret = mbedtls_x509_crt_parse(&impl_->cert,
+    int ret = mbedtls_x509_crt_parse(&impl_->own_cert,
                                  reinterpret_cast<const unsigned char*>(cfg.cert_pem),
                                  strlen(cfg.cert_pem) + 1);
-    if (ret != 0) { SetLastError("x509_crt_parse", ret); impl_->FreeAll(); return false; }
+    if (ret != 0) { SetLastError("x509_crt_parse", ret); impl_->FreeContexts(); return false; }
 
     // 启动时把证书"自报家门"打出来：算法、位数、有效期。
     // 换证书后日志自己就能证明烧进去的是哪一份，不用再靠人回忆，
     // 也不用从握手套件名（ECDHE-RSA / ECDHE-ECDSA）反推。
     {
         char info[768];
-        int n = mbedtls_x509_crt_info(info, sizeof(info), "  ", &impl_->cert);
+        const int n = mbedtls_x509_crt_info(info, sizeof(info), "  ", &impl_->own_cert);
         if (n > 0) {
             ESP_LOGI(TAG, "cert loaded:\n%s", info);
         } else {
@@ -275,259 +146,211 @@ bool TlsServer::Begin(const TlsServerConfig& cfg) {
     }
 
     // mbedTLS 4.x：5 参数签名
-    ret = mbedtls_pk_parse_key(&impl_->key,
+    ret = mbedtls_pk_parse_key(&impl_->own_key,
                                reinterpret_cast<const unsigned char*>(cfg.key_pem),
                                strlen(cfg.key_pem) + 1,
                                nullptr, 0);
-    if (ret != 0) { SetLastError("pk_parse_key", ret); impl_->FreeAll(); return false; }
+    if (ret != 0) { SetLastError("pk_parse_key", ret); impl_->FreeContexts(); return false; }
 
-    ret = mbedtls_ssl_conf_own_cert(&impl_->conf, &impl_->cert, &impl_->key);
-    if (ret != 0) { SetLastError("conf_own_cert", ret); impl_->FreeAll(); return false; }
+    ret = mbedtls_ssl_conf_own_cert(&impl_->ssl_conf, &impl_->own_cert, &impl_->own_key);
+    if (ret != 0) { SetLastError("conf_own_cert", ret); impl_->FreeContexts(); return false; }
 
-    // 并发许可信号量（幂等）
-    if (!impl_->handshake_sem) {
-        impl_->handshake_sem = xSemaphoreCreateCounting(
-            CONFIG_MAX_CONCURRENT_HANDSHAKES,
-            CONFIG_MAX_CONCURRENT_HANDSHAKES);
-        if (!impl_->handshake_sem) {
-            snprintf(g_last_error, sizeof(g_last_error), "xSemaphoreCreateCounting failed");
-            impl_->FreeAll();
-            return false;
-        }
-    }
+    impl_->ready = true;
 
-    impl_->rx_cap = rx_cap;
-    impl_->tx_cap = tx_cap;
-    impl_->ready  = true;
-
-    ESP_LOGI(TAG, "TLS server ready (mbedTLS 4.x/PSA, rx=%u tx=%u, maxConcurrent=%d)",
-             static_cast<unsigned>(impl_->rx_cap),
-             static_cast<unsigned>(impl_->tx_cap),
-             CONFIG_MAX_CONCURRENT_HANDSHAKES);
+    ESP_LOGI(TAG, "TLS server ready (mbedTLS 4.x/PSA, tx=%u, maxHandshake=%d)",
+             static_cast<unsigned>(impl_->tx_capacity),
+             CONFIG_MYTLS_MAX_HANDSHAKE_CONNS);
     return true;
 }
 
+/// @brief 释放所有资源（证书、私钥、配置、握手信号量）
+/// @note 需保证所有 TlsConnection 已关闭
 void TlsServer::End() {
     if (!impl_) return;
     // 前置约束：所有 TlsConnection 必须已关闭
-    impl_->FreeAll();
-    impl_->DestroySem();
+    impl_->FreeContexts();
+    impl_->DestroyHandshakeSlots();
 }
 
+/// @brief 获取最后一次失败信息描述
 const char* TlsServer::LastError() const {
-    return g_last_error;
+    return last_error_info;
 }
 
 // ============================================================
-// TlsConnection
+// TlsClient：客户端控制面
+// ============================================================
+// 与 TlsServer 完全对称：Begin 准备"一份配置模板 + 一份额度"，
+// Attach 把一条已建链的裸 TCP 升级上来。真正干活的 TlsConnection /
+// TlsRecordEngine 是共用的，所以这里只有"填配置"这一件事是新的。
 // ============================================================
 
-struct TlsConnection::Impl {
-    TlsConnection*   self{nullptr};
-    AsyncConnection* conn{nullptr};
-    mbedtls_ssl_context ssl;
+TlsClient& TlsClient::GetInstance() {
+    static TlsClient client;
+    return client;
+}
 
-    ByteRing rx;
-    ByteRing tx;
+TlsClient::TlsClient() : impl_(new (std::nothrow) Impl()) {
+    if (impl_) impl_->InitContexts();
+}
 
-    std::recursive_mutex mtx;
+TlsClient::~TlsClient() {
+    if (impl_) {
+        impl_->FreeContexts();
+        impl_->DestroyHandshakeSlots();
+        delete impl_;
+        impl_ = nullptr;
+    }
+}
 
-    std::atomic<bool> handshaken{false};
-    std::atomic<bool> closed{false};
+/// @brief 准备客户端配置模板
+/// @note 与服务的差别有三处，都在这里落地：
+///         1. ssl_config_defaults 的角色是 CLIENT；
+///         2. CA 放进 ca_chain（服务端是"自己的证书"）；
+///         3. 名字（SNI + 校验名）先拷进 Impl，Attach 时再交给每个连接。
+bool TlsClient::Begin(const TlsClientConfig& cfg) {
+    if (!impl_) return false;
+    if (impl_->ready) return true;
 
-    std::atomic<uint32_t> refs{1};
-    std::atomic<bool>     release_claimed{false};
-
-    SemaphoreHandle_t     handshake_sem{nullptr};
-    std::atomic<bool>     handshake_slot_held{false};
-
-    /// 指向 TlsServer::Impl::live_conns；析构时归还名额。
-    /// 为 nullptr 表示这条连接没有计入总数（例如 Accept 在 ssl_setup 之前失败）。
-    std::atomic<int>*     conn_counter{nullptr};
-
-    bool in_read{false};
-    bool allow_send{false};
-
-    /// 握手起始时刻（Accept 时记录），用于打印握手总耗时。
-    /// 换证书/换曲线时靠这个数字做对比，不用再猜。
-    int64_t hs_start_us{0};
-    /// mbedtls_ssl_handshake() 的累计墙钟：把"算"和"等"分开，
-    /// 440 ms 的握手是 CPU 算的，还是在等无线往返，一看便知。
-    int64_t hs_calc_us{0};
-
-    // 读缓冲：不需要等于 IN_CONTENT_LEN，mbedtls_ssl_read 是流式语义，
-    // 小缓冲会让 DriveLocked 的 while 循环多跑几轮，行为完全一致。
-    uint8_t plain[2048];
-
-    DataCb      on_data{nullptr};      void* on_data_arg{nullptr};
-    HandshakeCb on_hs{nullptr};        void* on_hs_arg{nullptr};
-    ErrorCb     on_err{nullptr};       void* on_err_arg{nullptr};
-    TlsErrorCb  on_tls_err{nullptr};   void* on_tls_err_arg{nullptr};
-    CloseCb     on_close{nullptr};     void* on_close_arg{nullptr};
-    DrainCb     on_drain{nullptr};     void* on_drain_arg{nullptr};
-
-    void AddRef() { refs.fetch_add(1, std::memory_order_relaxed); }
-    void Unref() {
-        if (refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete self;
+    // ---- 名字先拷下来 ----
+    // 不存调用方的指针：那个字符串多半是字面量，但没理由这么假设。
+    if (cfg.hostname && cfg.hostname[0] != '\0') {
+        const size_t n = strlen(cfg.hostname);
+        if (n >= Impl::kHostMax) {
+            snprintf(last_error_info, sizeof(last_error_info),
+                     "hostname too long (%u), max %u",
+                     static_cast<unsigned>(n), static_cast<unsigned>(Impl::kHostMax - 1));
+            ESP_LOGE(TAG, "%s", last_error_info);
+            return false;
+        }
+        memcpy(impl_->hostname, cfg.hostname, n + 1);
+    } else {
+        impl_->hostname[0] = '\0';
     }
 
-    void ReleaseHandshakeSlot() {
-        if (handshake_slot_held.exchange(false)) {
-            if (handshake_sem) xSemaphoreGive(handshake_sem);
+    // ---- CA 来源要先自洽 ----
+    // 要校验却没有任何东西可校验，是配置错误：在这里就失败，
+    // 别等到握手时对端发来证书才发现"没根可验"。
+    if (cfg.verify && !cfg.ca_pem && !cfg.use_crt_bundle) {
+        snprintf(last_error_info, sizeof(last_error_info),
+                 "verify=on 但没有 CA（ca_pem 与证书包都没给）");
+        ESP_LOGE(TAG, "%s", last_error_info);
+        return false;
+    }
+
+    if (!CorePrepare(*impl_, MBEDTLS_SSL_IS_CLIENT, cfg.tx_capacity, "client")) return false;
+
+    // ---- 时间前提：只提醒，不代劳 ----
+    // 证书有效期是拿 time() 比的。ESP32 没有带电池的 RTC，冷启动会停在 1970，
+    // 那时每一张公网证书都被判"尚未生效"（BADCERT_FUTURE）。
+    // 对时本身**不**在这里做：esp_netif_sntp 全局只能 init 一次，归属必须在
+    // 应用 / WiFi 层（连上 GOT_IP 之后），库内再 init 一次必定 INVALID_STATE，
+    // 而且一次 Begin 卡住等 NTP 也不该是协议层的行为。
+    // 这里只把"前提不满足"提前说清楚；握手失败的具体原因由记录层翻译
+    // verify_result（见 TlsRecordEngine::ReportFatal）。
+    if (cfg.verify) {
+        constexpr time_t kEpoch2025 = 1735689600;   // 2025-01-01
+        const time_t now = time(nullptr);
+        if (now < kEpoch2025) {
+            ESP_LOGW(TAG, "系统时间未同步（time=%lld）：证书有效期校验会失败，"
+                          "请先联网对时（esp_netif_sntp）",
+                     static_cast<long long>(now));
         }
     }
 
-    struct Aliver {
-        Impl* d;
-        explicit Aliver(Impl* i) : d(i) { d->AddRef(); }
-        ~Aliver() { d->Unref(); }
-    };
+    impl_->verify     = cfg.verify;
+    // verify=false 时连 CA 都不必挂：证书拿到了也不会去验
+    impl_->use_bundle = cfg.verify && (cfg.ca_pem == nullptr) && cfg.use_crt_bundle;
 
-    // ---------------- BIO ----------------
-
-    static int BioSend(void* ctx, const unsigned char* buf, size_t len) {
-        auto* d = static_cast<Impl*>(ctx);
-        if (!d || !d->conn) return MBEDTLS_ERR_SSL_WANT_WRITE;
-        if (d->closed.load() && !d->allow_send) return MBEDTLS_ERR_SSL_WANT_WRITE;
-
-        size_t total = 0;
-        while (total < len) {
-            size_t chunk = std::min(len - total, kMaxAppendChunk);
-            if (!d->conn->Append(buf + total, chunk, 0)) break;
-            total += chunk;
+    // ---- 校验对端的根 ----
+    int ret = 0;
+    if (cfg.ca_pem) {
+        ret = mbedtls_x509_crt_parse(&impl_->ca_chain,
+                                     reinterpret_cast<const unsigned char*>(cfg.ca_pem),
+                                     strlen(cfg.ca_pem) + 1);
+        if (ret != 0) {
+            SetLastError("x509_crt_parse(ca)", ret); impl_->FreeContexts(); return false;
         }
-        if (total > 0) d->conn->Flush();
-        if (total == 0) return MBEDTLS_ERR_SSL_WANT_WRITE;
-        return static_cast<int>(total);
+        mbedtls_ssl_conf_ca_chain(&impl_->ssl_conf, &impl_->ca_chain, nullptr);
+    } else if (impl_->use_bundle) {
+#ifdef CONFIG_MBEDTLS_CERTIFICATE_BUNDLE
+        // IDF 内置根证书包：把 verify 回调接到 bundle 上的 ~200 张根证书。
+        // 注意它内部会调 mbedtls_ssl_conf_verify，所以不要再自己 conf_ca_chain。
+        const esp_err_t err = esp_crt_bundle_attach(&impl_->ssl_conf);
+        if (err != ESP_OK) {
+            snprintf(last_error_info, sizeof(last_error_info),
+                     "esp_crt_bundle_attach failed (%d)", static_cast<int>(err));
+            impl_->FreeContexts();
+            return false;
+        }
+        ESP_LOGI(TAG, "CA: IDF 内置证书包");
+#else
+        snprintf(last_error_info, sizeof(last_error_info),
+                 "本工程未开启 CONFIG_MBEDTLS_CERTIFICATE_BUNDLE");
+        ESP_LOGE(TAG, "%s", last_error_info);
+        impl_->FreeContexts();
+        return false;
+#endif
     }
 
-    static int BioRecv(void* ctx, unsigned char* buf, size_t len) {
-        auto* d = static_cast<Impl*>(ctx);
-        if (!d) return MBEDTLS_ERR_SSL_WANT_READ;
-        size_t n = d->rx.Pop(buf, len);
-        if (n == 0) return MBEDTLS_ERR_SSL_WANT_READ;
-        return static_cast<int>(n);
+    // 只有"有根可验"时才要求对端出示能验过的证书；否则 VERIFY_NONE 收工
+    mbedtls_ssl_conf_authmode(&impl_->ssl_conf,
+                              cfg.verify ? MBEDTLS_SSL_VERIFY_REQUIRED : MBEDTLS_SSL_VERIFY_NONE);
+
+    // ---- mTLS：客户端自己的证书（可选）----
+    if (cfg.cert_pem && cfg.key_pem) {
+        ret = mbedtls_x509_crt_parse(&impl_->own_cert,
+                                     reinterpret_cast<const unsigned char*>(cfg.cert_pem),
+                                     strlen(cfg.cert_pem) + 1);
+        if (ret != 0) { SetLastError("x509_crt_parse(client)", ret); impl_->FreeContexts(); return false; }
+
+        ret = mbedtls_pk_parse_key(&impl_->own_key,
+                                   reinterpret_cast<const unsigned char*>(cfg.key_pem),
+                                   strlen(cfg.key_pem) + 1, nullptr, 0);
+        if (ret != 0) { SetLastError("pk_parse_key(client)", ret); impl_->FreeContexts(); return false; }
+
+        ret = mbedtls_ssl_conf_own_cert(&impl_->ssl_conf, &impl_->own_cert, &impl_->own_key);
+        if (ret != 0) { SetLastError("conf_own_cert(client)", ret); impl_->FreeContexts(); return false; }
+    } else if (cfg.cert_pem || cfg.key_pem) {
+        // 只给一半是配置错误，但不必致命：当作"不做 mTLS"，把话说清楚即可
+        ESP_LOGW(TAG, "mTLS 只给了 cert/key 之一，按不启用处理");
     }
 
-    // ---------------- 状态推进 ----------------
+    impl_->ready = true;
 
-    void FailLocked(int ret, const char* stage = "tls") {
-        if (closed.load()) return;
-        if (ret == MBEDTLS_ERR_SSL_FATAL_ALERT_MESSAGE) {
-            const unsigned alert = static_cast<unsigned>(ssl.in_fatal_alert_type);
-            // 对端主动发了 fatal alert：说明它收到了我们的东西并判定不接受。
-            //   bad_certificate(42) / unsupported_certificate(43) / certificate_revoked(44)
-            //   certificate_expired(45) / certificate_unknown(46) / unknown_ca(48)
-            // 这一组全是"客户端不接受这张证书"。自签证书下这是**预期行为**，
-            // 不是设备故障（浏览器预连接/系统探测本来就不需要成功），
-            // 因此降为 INFO，避免满屏 E/W 掩盖真正的错误（如 -0x008D）。
-            const bool cert_reject = (alert >= 42 && alert <= 48);
-            snprintf(g_last_error, sizeof(g_last_error),
-                     "%s: peer fatal alert %u (%s)", stage, alert, AlertName(alert));
-            if (cert_reject) {
-                ESP_LOGI(TAG, "peer rejected cert: alert %u (%s) after %lld ms (calc %lld ms)",
-                         alert, AlertName(alert),
-                         static_cast<long long>((esp_timer_get_time() - hs_start_us) / 1000),
-                         static_cast<long long>(hs_calc_us / 1000));
-            } else {
-                ESP_LOGW(TAG, "TLS error -0x%04X at %s after %lld ms (calc %lld ms) -> peer fatal alert %u (%s)",
-                         -ret, stage,
-                         static_cast<long long>((esp_timer_get_time() - hs_start_us) / 1000),
-                         static_cast<long long>(hs_calc_us / 1000),
-                         alert, AlertName(alert));
-            }
-        } else {
-            SetLastError(stage, ret);
-            ESP_LOGW(TAG, "TLS error -0x%04X at %s after %lld ms (calc %lld ms)", -ret, stage,
-                     static_cast<long long>((esp_timer_get_time() - hs_start_us) / 1000),
-                     static_cast<long long>(hs_calc_us / 1000));
-        }
-        if (on_tls_err) on_tls_err(on_tls_err_arg, ret);
-        if (on_err) on_err(on_err_arg, kErrAbrt);
-        CloseLocked();
-    }
+    ESP_LOGI(TAG, "TLS client ready (verify=%d, ca=%s, sni=%s, tx=%u, maxHandshake=%d)",
+             cfg.verify ? 1 : 0,
+             cfg.ca_pem ? "pem" : (impl_->use_bundle ? "bundle" : "none"),
+             impl_->hostname[0] ? impl_->hostname : "(none)",
+             static_cast<unsigned>(impl_->tx_capacity),
+             CONFIG_MYTLS_MAX_HANDSHAKE_CONNS);
+    return true;
+}
 
-    void CloseLocked() {
-        if (closed.exchange(true)) return;
-        // 关闭立即释放握手槽位：排队中的连接可以开始握手
-        ReleaseHandshakeSlot();
+/// @brief 把已建链的裸 TCP 升级为 TLS 客户端
+/// @note 只是把客户端的 core 与名字转发给两端共用的装配入口
+TlsConnection* TlsClient::Attach(AsyncConnection* conn, bool auto_release) {
+    if (!impl_ || !impl_->ready || !conn) return nullptr;
+    return TlsConnection::Create(*impl_, conn, auto_release, impl_->hostname);
+}
 
-        if (handshaken.load() && conn) {
-            allow_send = true;
-            mbedtls_ssl_close_notify(&ssl);
-            allow_send = false;
-            conn->Flush();
-        }
-        if (conn) conn->Close();
-        if (on_close) on_close(on_close_arg);
-    }
+/// @brief 释放客户端控制面（CA、配置模板、握手信号量）
+/// @note 前置约束与 TlsServer::End 相同：先把所有 TlsConnection 关掉
+void TlsClient::End() {
+    if (!impl_) return;
+    impl_->FreeContexts();
+    impl_->DestroyHandshakeSlots();
+}
 
-    void DrainTxLocked() {
-        uint8_t tmp[512];
-        while (!tx.Empty() && !closed.load()) {
-            size_t n = tx.Peek(tmp, sizeof(tmp));
-            if (n == 0) break;
-            int ret = mbedtls_ssl_write(&ssl, tmp, n);
-            if (ret > 0) {
-                tx.Drop(static_cast<size_t>(ret));
-                continue;
-            }
-            if (ret == MBEDTLS_ERR_SSL_WANT_WRITE ||
-                ret == MBEDTLS_ERR_SSL_WANT_READ) {
-                return;
-            }
-            FailLocked(ret, "ssl_write");
-            return;
-        }
-    }
+const char* TlsClient::LastError() const {
+    return last_error_info;
+}
 
-    void DriveLocked() {
-        if (closed.load()) return;
-
-        if (!handshaken.load()) {
-            int64_t t0 = esp_timer_get_time();
-            int ret = mbedtls_ssl_handshake(&ssl);
-            hs_calc_us += esp_timer_get_time() - t0;
-            if (ret == 0) {
-                handshaken.store(true);
-                ReleaseHandshakeSlot();   // 握手成功，立即释放槽位
-                DrainTxLocked();
-                if (closed.load()) return;
-                ESP_LOGI(TAG, "handshake ok");
-                if (on_hs) on_hs(on_hs_arg, self);
-                if (closed.load()) return;
-            } else if (ret == MBEDTLS_ERR_SSL_WANT_READ ||
-                       ret == MBEDTLS_ERR_SSL_WANT_WRITE) {
-                return;
-            } else {
-                FailLocked(ret, "handshake");
-                return;
-            }
-        }
-
-        in_read = true;
-        while (!closed.load()) {
-            int n = mbedtls_ssl_read(&ssl, plain, sizeof(plain));
-            if (n > 0) {
-                if (on_data) on_data(on_data_arg, plain, static_cast<size_t>(n));
-                continue;
-            }
-            if (n == MBEDTLS_ERR_SSL_WANT_READ ||
-                n == MBEDTLS_ERR_SSL_WANT_WRITE) break;
-            if (n == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) { CloseLocked(); break; }
-            if (n == 0) break;
-            FailLocked(n, "ssl_read");
-            break;
-        }
-        in_read = false;
-
-        if (!closed.load()) DrainTxLocked();
-    }
-};
-
+/// @brief kPull 模式下，Tls到AsyncTcp的桥接
 struct TlsCallbacks {
-    static void OnData(void* arg, void* data, size_t len) {
-        static_cast<TlsConnection*>(arg)->FeedCipher(data, len);
+    /// @brief kPull 模式的唤醒：不带字节，只负责推进一次 mbedTLS
+    static void OnRxWake(void* arg) {
+        static_cast<TlsConnection*>(arg)->OnTcpRxWake();
     }
     static void OnDrain(void* arg) {
         static_cast<TlsConnection*>(arg)->OnTcpDrain();
@@ -540,271 +363,390 @@ struct TlsCallbacks {
     }
 };
 
-TlsConnection::TlsConnection(AsyncConnection* conn, size_t rx_cap, size_t tx_cap)
-    : impl_(new (std::nothrow) Impl()) {
-    if (!impl_) return;
-    impl_->self = this;
-    impl_->conn = conn;
-    mbedtls_ssl_init(&impl_->ssl);
-    if (!impl_->rx.Init(rx_cap) || !impl_->tx.Init(tx_cap)) {
-        ESP_LOGE(TAG, "ring buffer init failed (rx=%u tx=%u)",
-                 static_cast<unsigned>(rx_cap), static_cast<unsigned>(tx_cap));
-    }
+TlsConnection::TlsConnection(AsyncConnection* conn, size_t tx_cap)
+    : tcp_(conn)
+    , tx_cap_(tx_cap)
+    , record_engine_(new (std::nothrow) TlsRecordEngine()) 
+{}
+
+TlsConnection::~TlsConnection() = default;
+
+
+/// @brief 设置底层记录引擎
+/// @param hostname 仅客户端用（SNI + 证书名校验），服务端传 nullptr
+bool TlsConnection::Setup(mbedtls_ssl_config* conf, const char* hostname) {
+    if (!record_engine_ || !tcp_) return false;
+
+    TlsRecordEngine::Events ev;
+    ev.ctx                  = this;
+    ev.on_handshaked        = &TlsConnection::EvReleaseSlot;
+    ev.on_established       = &TlsConnection::EvEstablished;
+    ev.on_decrypted_data    = &TlsConnection::EvDecryptBytes;
+    ev.on_fatal             = &TlsConnection::EvFatal;
+    ev.on_closed            = &TlsConnection::EvClosed;
+    record_engine_->BindEvents(ev);
+
+    if (!record_engine_->Init(tcp_, conf, tx_cap_)) return false;
+
+    // 名字要在首次握手之前设：客户端不发 SNI、也没法校验
+    // "证书是不是发给这个域的"。服务端不设（hostname == nullptr）。
+    return record_engine_->SetHostname(hostname);
 }
 
-TlsConnection::~TlsConnection() {
-    if (impl_) {
-        impl_->ReleaseHandshakeSlot();
-        if (impl_->conn_counter) impl_->conn_counter->fetch_sub(1);
-        mbedtls_ssl_free(&impl_->ssl);
-        delete impl_;
-        impl_ = nullptr;
-    }
+/// @brief 记录握手开始时间
+void TlsConnection::MarkHandshakeStart() {
+    if (record_engine_) record_engine_->MarkHandshakeStart();
 }
 
-bool TlsConnection::Append(const void* data, size_t len, uint8_t flags,
-                           CompeleteCb cb, void* ctx) {
-    (void)flags; (void)cb; (void)ctx;
-    if (!impl_ || !data || len == 0) return false;
-    Impl::Aliver alive(impl_);
-    std::lock_guard<std::recursive_mutex> g(impl_->mtx);
-
-    if (impl_->closed.load()) return false;
-
-    if (!impl_->handshaken.load() || impl_->in_read || !impl_->tx.Empty()) {
-        return impl_->tx.PushAll(data, len);
-    }
-
-    int ret = mbedtls_ssl_write(&impl_->ssl,
-                                static_cast<const unsigned char*>(data), len);
-    if (ret >= 0) {
-        size_t sent = static_cast<size_t>(ret);
-        if (sent == len) return true;
-        if (impl_->tx.PushAll(static_cast<const uint8_t*>(data) + sent, len - sent)) {
-            return true;
-        }
-        ESP_LOGE(TAG, "tx buffer too small, need %u more bytes",
-                 static_cast<unsigned>(len - sent));
-        impl_->FailLocked(MBEDTLS_ERR_SSL_BUFFER_TOO_SMALL, "tx_overflow");
-        return false;
-    }
-
-    if (ret == MBEDTLS_ERR_SSL_WANT_WRITE || ret == MBEDTLS_ERR_SSL_WANT_READ) {
-        return impl_->tx.PushAll(data, len);
-    }
-
-    impl_->FailLocked(ret, "ssl_write");
-    return false;
-}
-
-size_t TlsConnection::Flush() {
-    if (!impl_) return 0;
-    Impl::Aliver alive(impl_);
-    std::lock_guard<std::recursive_mutex> g(impl_->mtx);
-    if (impl_->closed.load()) return 0;
-    impl_->DrainTxLocked();
-    return impl_->conn ? impl_->conn->Flush() : 0;
-}
-
-void TlsConnection::Close() {
-    if (!impl_) return;
-    Impl::Aliver alive(impl_);
-    std::lock_guard<std::recursive_mutex> g(impl_->mtx);
-    impl_->CloseLocked();
-}
-
+/// @brief 唯一的销毁入口：减引用，归零 delete
 void TlsConnection::Release() {
-    if (!impl_) { delete this; return; }
-    if (impl_->release_claimed.exchange(true)) return;
-    impl_->Unref();
+    if (!record_engine_) { delete this; return; }   // 装配失败的边界：没有计数可减
+    if (release_claimed_.exchange(true)) return;    // 幂等：只认第一次
+    if (refs_.fetch_sub(1, std::memory_order_acq_rel) == 1) delete this;
 }
+
+// ---------------- 数据面转发 ----------------
+
+/// @brief 将数据推入底层记录引擎
+/// @return 只有数据能够完整推入时才返回true
+/// @note flags / cb / ctx 原样透传：记录层据此决定是拷一份还是只登记指针。
+///       flags 不带 TCP_WRITE_FLAG_COPY 即 nocopy，cb 只是可选的完成通知。
+bool TlsConnection::Append(const void* data, size_t len, uint8_t flags,
+                           CompeleteCb cb, void* ctx)
+{
+    if (!record_engine_ || !data || len == 0) return false;
+    Aliver alive(this);
+    std::lock_guard<std::recursive_mutex> g(record_engine_->Mtx());
+    return record_engine_->Append(data, len, flags, cb, ctx);
+}
+/// @brief 将数据推入Lwip中
+size_t TlsConnection::Flush() {
+    if (!record_engine_) return 0;
+    Aliver alive(this);
+    std::lock_guard<std::recursive_mutex> g(record_engine_->Mtx());
+    if (record_engine_->IsClosed()) return 0;
+    record_engine_->FlushPendingPlain();
+    return record_engine_->FlushTcp();
+}
+
+/// @brief 关闭连接
+void TlsConnection::Close() {
+    if (!record_engine_) return;
+    Aliver alive(this);
+    std::lock_guard<std::recursive_mutex> g(record_engine_->Mtx());
+    record_engine_->Shutdown();
+}
+
+// ---------------- 回调注册 ----------------
+// 全部走 record_engine_->Mtx()：与派发路径互斥
 
 void TlsConnection::OnData(DataCb cb, void* arg) {
-    if (!impl_) return;
-    std::lock_guard<std::recursive_mutex> g(impl_->mtx);
-    impl_->on_data = cb;
-    impl_->on_data_arg = arg;
+    if (!record_engine_) return;
+    std::lock_guard<std::recursive_mutex> g(record_engine_->Mtx());
+    on_data_ = cb;
+    on_data_arg_ = arg;
 }
 
 void TlsConnection::OnHandshake(HandshakeCb cb, void* arg) {
-    if (!impl_) return;
-    std::lock_guard<std::recursive_mutex> g(impl_->mtx);
-    impl_->on_hs = cb;
-    impl_->on_hs_arg = arg;
+    if (!record_engine_) return;
+    std::lock_guard<std::recursive_mutex> g(record_engine_->Mtx());
+    on_handshake_ = cb;
+    on_handshake_arg_ = arg;
 }
 
 void TlsConnection::OnError(ErrorCb cb, void* arg) {
-    if (!impl_) return;
-    std::lock_guard<std::recursive_mutex> g(impl_->mtx);
-    impl_->on_err = cb;
-    impl_->on_err_arg = arg;
+    if (!record_engine_) return;
+    std::lock_guard<std::recursive_mutex> g(record_engine_->Mtx());
+    on_error_ = cb;
+    on_error_arg_ = arg;
 }
 
 void TlsConnection::OnTlsError(TlsErrorCb cb, void* arg) {
-    if (!impl_) return;
-    std::lock_guard<std::recursive_mutex> g(impl_->mtx);
-    impl_->on_tls_err = cb;
-    impl_->on_tls_err_arg = arg;
+    if (!record_engine_) return;
+    std::lock_guard<std::recursive_mutex> g(record_engine_->Mtx());
+    on_tls_error_ = cb;
+    on_tls_error_arg_ = arg;
 }
 
 void TlsConnection::OnClose(CloseCb cb, void* arg) {
-    if (!impl_) return;
-    std::lock_guard<std::recursive_mutex> g(impl_->mtx);
-    impl_->on_close = cb;
-    impl_->on_close_arg = arg;
+    if (!record_engine_) return;
+    std::lock_guard<std::recursive_mutex> g(record_engine_->Mtx());
+    on_close_ = cb;
+    on_close_arg_ = arg;
 }
 
 void TlsConnection::OnDrain(DrainCb cb, void* arg) {
-    if (!impl_) return;
-    std::lock_guard<std::recursive_mutex> g(impl_->mtx);
-    impl_->on_drain = cb;
-    impl_->on_drain_arg = arg;
+    if (!record_engine_) return;
+    std::lock_guard<std::recursive_mutex> g(record_engine_->Mtx());
+    on_drain_ = cb;
+    on_drain_arg_ = arg;
 }
 
+// ---------------- 状态查询 ----------------
+
+/// @brief 是否握手完成
+bool TlsConnection::IsHandshaken() const { return record_engine_ && record_engine_->IsHandshakeDone(); }
+
+/// @brief 连接是否关闭
+bool TlsConnection::IsClosed() const { return !record_engine_ || record_engine_->IsClosed(); }
+
+/// @brief 获取底层TCP连接
+/// @note 禁止在它上面 Read/Append或改 RxMode
+///       那会绕过 TLS 记录层直接破坏字节序
+AsyncConnection* TlsConnection::Tcp() const { return record_engine_ ? record_engine_->tcp() : nullptr; }
+
+/// @brief 设置接收超时时间
+/// @warning 语义是"密文多久不到"，不是"明文多久不到"
 void TlsConnection::SetRxTimeout(uint16_t second) {
-    if (impl_ && impl_->conn) impl_->conn->SetRxTimeout(second);
+    if (record_engine_ && record_engine_->tcp()) record_engine_->tcp()->SetRxTimeout(second);
 }
 
-bool TlsConnection::IsHandshaken() const { return impl_ && impl_->handshaken.load(); }
-bool TlsConnection::IsClosed() const { return !impl_ || impl_->closed.load(); }
-AsyncConnection* TlsConnection::Tcp() const { return impl_ ? impl_->conn : nullptr; }
-
-// ---------------- 内部入口 ----------------
-
-void TlsConnection::FeedCipher(const void* data, size_t len) {
-    if (!impl_ || !data || len == 0) return;
-    Impl::Aliver alive(impl_);
-    std::lock_guard<std::recursive_mutex> g(impl_->mtx);
-
-    const uint8_t* p = static_cast<const uint8_t*>(data);
-    size_t left = len;
-
-    // 逐段喂入：rx 塞入一段 → DriveLocked 让 mbedTLS 把这批密文
-    // 拷进自己的 in_buf → rx 腾空 → 塞下一段。
-    // 因此 rx 只要 > 0 就能正确工作，与 IN_CONTENT_LEN 无关。
-    // 循环中 rx "塞满后 Drive 仍未腾出空间"的情况不会发生，因为
-    // BioRecv 一旦被调用就会把 rx 里现有数据全部取走。
-    while (left > 0 && !impl_->closed.load()) {
-        size_t room = impl_->rx.Capacity() - impl_->rx.Size();
-        if (room == 0) {
-            impl_->DriveLocked();
-            room = impl_->rx.Capacity() - impl_->rx.Size();
-            if (room == 0 || impl_->closed.load()) {
-                ESP_LOGE(TAG, "rx ring full after drive (capacity=%u)",
-                         static_cast<unsigned>(impl_->rx.Capacity()));
-                impl_->FailLocked(MBEDTLS_ERR_SSL_BUFFER_TOO_SMALL, "rx_overflow");
-                return;
-            }
-        }
-        size_t chunk = std::min(left, room);
-        impl_->rx.Push(p, chunk);
-        p += chunk;
-        left -= chunk;
-        impl_->DriveLocked();
-    }
+// ---------------- 事件委派（TlsRecordEngine -> 业务回调表）----------------
+/// @brief TLS记录层引擎回调：释放握手资源
+void TlsConnection::EvReleaseSlot(void* ctx) {
+    static_cast<TlsConnection*>(ctx)->ReleaseHandshakeSlot();
+}
+/// @brief TLS记录层引擎回调：通知连接建立
+void TlsConnection::EvEstablished(void* ctx) {
+    static_cast<TlsConnection*>(ctx)->NotifyEstablished();
+}
+/// @brief TLS记录层引擎回调：通知数据解密完成
+void TlsConnection::EvDecryptBytes(void* ctx, const uint8_t* data, size_t len) {
+    static_cast<TlsConnection*>(ctx)->NotifyDecryptBytes(data, len);
+}
+/// @brief TLS记录层引擎回调：通知发生致命错误
+void TlsConnection::EvFatal(void* ctx, int mbedtls_err) {
+    static_cast<TlsConnection*>(ctx)->NotifyFatal(mbedtls_err);
+}
+/// @brief TLS记录层引擎回调：通知连接关闭
+void TlsConnection::EvClosed(void* ctx) {
+    static_cast<TlsConnection*>(ctx)->NotifyClosed();
 }
 
+/// @brief 归还握手资源
+/// @note 幂等：握手成功与关闭两处都会调
+void TlsConnection::ReleaseHandshakeSlot() {
+    permit_.Release();      
+}
+
+/// @brief 调用连接建立完成回调
+void TlsConnection::NotifyEstablished() {
+    if (on_handshake_) on_handshake_(on_handshake_arg_, this);
+}
+
+/// @brief 调用数据解密完成回调
+void TlsConnection::NotifyDecryptBytes(const uint8_t* data, size_t len) {
+    if (on_data_) on_data_(on_data_arg_, const_cast<uint8_t*>(data), len);
+}
+
+/// @brief 调用致命错误回调
+/// @note 先调用上层tls错误回调，再调用底层tcp错误回调，最后关闭连接
+void TlsConnection::NotifyFatal(int mbedtls_err) {
+    // 顺序与原实现一致：先报 TLS 层错误码，再报 err_t，最后关闭。
+    if (on_tls_error_) on_tls_error_(on_tls_error_arg_, mbedtls_err);
+    if (on_error_) on_error_(on_error_arg_, kErrAbort);
+    record_engine_->Shutdown();
+}
+
+/// @brief 调用连接关闭回调
+void TlsConnection::NotifyClosed() {
+    if (on_close_) on_close_(on_close_arg_);
+}
+
+// ---------------- Lwip 侧入口 ----------------
+
+/// @brief kPush 模式唤醒入口：
+/// @note conn 已经把密文挂在 buffer_link_ 时，
+///       推进一次 mbedTLS 完成解密
+void TlsConnection::OnTcpRxWake() {
+    if (!record_engine_) return;
+    Aliver alive(this);
+    std::lock_guard<std::recursive_mutex> g(record_engine_->Mtx());
+    // Pump 内部会 FlushAck，把本轮取走的字节还回接收窗口
+    record_engine_->Pump();
+}
+
+/// @brief kPull 模式唤醒入口：
+/// @note 发送队列完成
 void TlsConnection::OnTcpDrain() {
-    if (!impl_) return;
-    Impl::Aliver alive(impl_);
-    std::lock_guard<std::recursive_mutex> g(impl_->mtx);
-    if (impl_->closed.load()) return;
+    if (!record_engine_) return;
+    Aliver alive(this);
+    std::lock_guard<std::recursive_mutex> g(record_engine_->Mtx());
+    if (record_engine_->IsClosed()) return;
+
+    // 释放密文环
+    record_engine_->ReclaimSecRing();
 
     // 握手阶段也可能拿到 WANT_WRITE（SendPool 满 / 发送窗口满）。
     // 此时 mbedTLS 把没发完的字节记在 out_left 里，等下一次
     // mbedtls_ssl_handshake 调用来续发 —— 而这个 drain 事件就是唯一的入口。
     // 早期版本这里直接 return，握手会永久挂起（客户端只能等到自己超时后 RST）。
-    if (!impl_->handshaken.load()) {
-        impl_->DriveLocked();
-        if (impl_->closed.load()) return;
-        if (!impl_->handshaken.load()) return;
+
+    // 握手阶段数据处理
+    if (!record_engine_->IsHandshakeDone()) {
+        record_engine_->Pump();
+        if (record_engine_->IsClosed()) return;
+        if (!record_engine_->IsHandshakeDone()) return;
     }
 
-    if (impl_->handshaken.load() && !impl_->tx.Empty()) {
-        impl_->DrainTxLocked();
-        if (impl_->closed.load()) return;
-        if (impl_->conn) impl_->conn->Flush();
+    // 握手完成、存在明文数据处理
+    if (record_engine_->IsHandshakeDone() && record_engine_->HasPendingPlain()) {
+        record_engine_->FlushPendingPlain();
+        if (record_engine_->IsClosed()) return;
     }
 
-    if (impl_->handshaken.load() && impl_->tx.Empty() && impl_->on_drain) {
-        impl_->on_drain(impl_->on_drain_arg);
+    // 尝试提交密文环数据
+    if (record_engine_->IsHandshakeDone()) record_engine_->FlushTcp();
+
+    if (record_engine_->IsHandshakeDone() && !record_engine_->HasPendingPlain() && on_drain_) {
+        on_drain_(on_drain_arg_);
     }
 }
 
+/// @brief 错误回调
 void TlsConnection::OnTcpError(err_t err) {
-    if (!impl_) return;
-    Impl::Aliver alive(impl_);
-    std::lock_guard<std::recursive_mutex> g(impl_->mtx);
-    if (impl_->closed.load()) return;
-    if (impl_->on_err) impl_->on_err(impl_->on_err_arg, err);
-    impl_->CloseLocked();
+    if (!record_engine_) return;
+    Aliver alive(this);
+    std::lock_guard<std::recursive_mutex> g(record_engine_->Mtx());
+    if (record_engine_->IsClosed()) return;
+    if (on_error_) on_error_(on_error_arg_, err);
+    record_engine_->Shutdown();
 }
 
 // ============================================================
-// Accept：并发受限的升级入口
+// RAII：握手槽位与总连接名额
 // ============================================================
 
-TlsConnection* TlsServer::Accept(AsyncConnection* conn, bool auto_release) {
-    if (!impl_ || !impl_->ready || !conn) return nullptr;
+/// @brief 尝试获取握手槽位
+bool TlsConnection::HandshakePermit::TryAcquire(void* semaphore) {
+    if (!semaphore) return false;
+    if (xSemaphoreTake(static_cast<SemaphoreHandle_t>(semaphore), 0) != pdTRUE) return false;
+    sem = semaphore;
+    return true;
+}
 
-    // 总连接数上限：握手槽位只管"握手中"，已握手完成的连接同样常驻
-    // 28KB 左右，不限总量时浏览器开 6 条就会把堆吃光（-0x008D）。
-    // 这里直接拒绝，由上层 Close() 掉，客户端会自己重连。
-    if (impl_->live_conns.load(std::memory_order_relaxed) >= CONFIG_TLS_MAX_CONNECTIONS) {
-        snprintf(g_last_error, sizeof(g_last_error),
-                 "connections full (max=%d)", CONFIG_TLS_MAX_CONNECTIONS);
-        ESP_LOGW(TAG, "%s, reject port=%u", g_last_error,
-                 static_cast<unsigned>(conn->GetRemotePort()));
+/// @brief 释放握手槽位
+void TlsConnection::HandshakePermit::Release() {
+    if (sem) {
+        xSemaphoreGive(static_cast<SemaphoreHandle_t>(sem));
+        sem = nullptr;
+    }
+}
+
+/// @brief 释放握手槽位
+TlsConnection::HandshakePermit::~HandshakePermit() {
+    Release();
+}
+
+/// @brief 绑定总连接名额
+void TlsConnection::ConnQuota::Bind(std::atomic<uint16_t>* live_conns) {
+    counter = live_conns;
+    if (counter) counter->fetch_add(1, std::memory_order_relaxed);
+}
+
+TlsConnection::ConnQuota::~ConnQuota() {
+    if (counter) counter->fetch_sub(1, std::memory_order_relaxed);
+}
+
+/// @brief holder 的删除器
+/// @note ~TlsConnection 是私有的，"只能走 Release"
+struct TlsConnectionDeleter {
+    void operator()(TlsConnection* c) const noexcept {
+        if (c) c->Release();
+    }
+};
+
+// ============================================================
+// 升级入口：服务端 Accept / 客户端 Attach 都走 Create
+// ============================================================
+
+/// @brief 两端共用的装配：占名额 -> 建记录层 -> 挂 lwIP 钩子 -> 切 kPull
+/// @param core     服务端或客户端的 TlsCore
+/// @param hostname 仅客户端用，服务端传 nullptr
+/// @return 返回nullptr时，用户应当直接 conn->Close()，返回nullptr的情况：
+///          1. 存活连接数达到上限
+///          2. 握手并发数达到上限
+///          3. 内存不足（常见-0x008D）/ ssl_setup 失败
+/// @note 资源受限时，需限制这2个上限（尤其是握手并发上限，内存临时占用较大）
+TlsConnection* TlsConnection::Create(TlsCore& core, AsyncConnection* conn,
+                                     bool auto_release, const char* hostname) {
+    if (!conn) return nullptr;
+
+    // 检查连接数是否达到上限
+    if (core.live_conns.load(std::memory_order_relaxed) >= CONFIG_MYTLS_MAX_CONNECTIONS) {
+        snprintf(last_error_info, sizeof(last_error_info),
+                "TlsConns Full (max=%d)", CONFIG_MYTLS_MAX_CONNECTIONS);
+        if (CONFIG_PRINT_MYTLS_DEBUG_INFO) {
+            ESP_LOGW(TAG, "%s, reject port=%u", last_error_info,
+                static_cast<unsigned>(conn->GetRemotePort()));
+        }
         return nullptr;
     }
 
-    // 非阻塞取槽位
-    if (!impl_->handshake_sem ||
-        xSemaphoreTake(impl_->handshake_sem, 0) != pdTRUE) {
-        snprintf(g_last_error, sizeof(g_last_error),
-                 "handshake slots full (max=%d)", CONFIG_MAX_CONCURRENT_HANDSHAKES);
-        ESP_LOGW(TAG, "%s, reject port=%u", g_last_error,
-                 static_cast<unsigned>(conn->GetRemotePort()));
+    // 闸门二：非阻塞取握手槽位。
+    HandshakePermit permit;  // 栈对象，非正常路径均可释放
+    if (!permit.TryAcquire(core.handshake_slots)) {
+        snprintf(last_error_info, sizeof(last_error_info),
+                 "handshake slots full (max=%d)", CONFIG_MYTLS_MAX_HANDSHAKE_CONNS);
+        if (CONFIG_PRINT_MYTLS_DEBUG_INFO) {
+            ESP_LOGW(TAG, "%s, reject port=%u", last_error_info,
+                        static_cast<unsigned>(conn->GetRemotePort()));
+        }
         return nullptr;
     }
 
-    auto* t = new (std::nothrow) TlsConnection(conn, impl_->rx_cap, impl_->tx_cap);
-    if (!t || !t->impl_) {
-        xSemaphoreGive(impl_->handshake_sem);
-        delete t;
+    // 创建自管理的TlsConnection（自定义删除器）
+    std::unique_ptr<TlsConnection, TlsConnectionDeleter> holder(
+        new (std::nothrow) TlsConnection(conn, core.tx_capacity));
+    if (!holder) {
+        snprintf(last_error_info, sizeof(last_error_info), "TlsConnection alloc failed");
         return nullptr;
     }
-    t->impl_->handshake_sem       = impl_->handshake_sem;
-    t->impl_->handshake_slot_held = true;
-
-    int ret = mbedtls_ssl_setup(&t->impl_->ssl, &impl_->conf);
-    if (ret != 0) {
-        SetLastError("ssl_setup", ret);
-        ESP_LOGE(TAG, "TLS 升级失败: %s", g_last_error);
-        delete t;
+    if (!holder->Ok()) {
+        snprintf(last_error_info, sizeof(last_error_info), "TlsRecordEngine alloc failed");
         return nullptr;
     }
+    // ssl_setup + set_bio + 发送环分配，全在 TlsRecordEngine::Init 里；
+    // 客户端还要在这里补一个 hostname（SNI + 校验名）
+    if (!holder->Setup(&core.ssl_conf, hostname)) {
+        ESP_LOGE(TAG, "TLS 升级失败: %s", last_error_info);
+        return nullptr;      
+    }
 
-    // ssl_setup 成功才算真正占住一个连接名额；失败路径已经 delete t，
-    // 那时 conn_counter 仍为 nullptr，不会误减计数。
-    t->impl_->conn_counter = &impl_->live_conns;
-    impl_->live_conns.fetch_add(1, std::memory_order_relaxed);
+    // 走到这里才算真正占住资源：槽位所有权转入对象，并登记总连接名额。
+    // 占用持有的槽位、登记连接数量
+    holder->permit_ = std::move(permit);
+    holder->quota_.Bind(&core.live_conns);
 
-    mbedtls_ssl_set_bio(&t->impl_->ssl, t->impl_,
-                        &TlsConnection::Impl::BioSend,
-                        &TlsConnection::Impl::BioRecv,
-                        nullptr);
-
-    conn->OnData(&TlsCallbacks::OnData, t);
-    conn->OnDrain(&TlsCallbacks::OnDrain, t);
-    conn->OnError(&TlsCallbacks::OnError, t);
+    auto* tls = holder.get();
+    conn->OnRxWake(&TlsCallbacks::OnRxWake, tls);
+    conn->OnDrain(&TlsCallbacks::OnDrain, tls);
+    conn->OnError(&TlsCallbacks::OnError, tls);
+    // kPull 下这条回调不再携带字节，显式清掉以免残留（Init 已清，这里是双保险）
+    conn->OnData(nullptr, nullptr);
     if (auto_release) {
-        conn->OnRelease(&TlsCallbacks::OnRelease, t);
+        conn->OnRelease(&TlsCallbacks::OnRelease, tls);
     } else {
         conn->OnRelease(nullptr, nullptr);
     }
 
-    ESP_LOGI(TAG, "TLS handshake start");
-    t->impl_->hs_start_us = esp_timer_get_time();
-    return t;
+
+    if (CONFIG_PRINT_MYTLS_DEBUG_INFO) {
+        ESP_LOGI(TAG, "TLS handshake start, port=%u, heap=%u, largest=%u",
+                 static_cast<unsigned>(conn->GetRemotePort()),
+                 static_cast<unsigned>(esp_get_free_heap_size()),
+                 static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)));
+    }
+    holder->MarkHandshakeStart();
+
+    // TLS建立完成，将底层TCP连接切换到拉模式
+    conn->SetRxMode(RxMode_t::kPull);
+
+    return holder.release();
+}
+
+/// @brief 服务端入口：转发给共用的 Create
+TlsConnection* TlsServer::Accept(AsyncConnection* conn, bool auto_release) {
+    if (!impl_ || !impl_->ready) return nullptr;
+    return TlsConnection::Create(*impl_, conn, auto_release, nullptr);
 }

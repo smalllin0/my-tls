@@ -1,36 +1,113 @@
-menu "MyBackground 组件配置"
+menu "MyTLS 组件配置"
 
-    config MAX_CONCURRENT_HANDSHAKES
-        int "同时持有 ssl_context 的最大连接数"
+    config MYTLS_MAX_CONNECTIONS
+        int "同时存活的 TLS 连接数上限(含握手中)"
+        range 1 10
+        default 4
+        help
+            同一时刻允许存在几条 TLS 连接，含已握手完成、正在收发数据的。
+            每条约占 31KB 常驻，只在连接析构时归还，所以它约束的是内存占用
+            的下限（稳态），而不是峰值：
+
+                mbedTLS in_buf      约 16.7KB  （IN_CONTENT_LEN 16384 + 头部余量）
+                mbedTLS out_buf     约  4.4KB  （OUT_CONTENT_LEN 4096 + 头部余量）
+                明文缓冲 plain          2.0KB
+                发送缓冲 tx             8.0KB  （MYTLS_TX_BUFFER_SIZE）
+                对象与 PSA 会话      约  0.5KB
+
+            超限时 Accept 返回 nullptr，上层直接关闭裸 TCP（不排队），
+            日志为「connections full」，客户端会自己重连。
+
+            浏览器对同一 host 通常并发 6 条。默认 4 意味着第 5、6 条被拒后
+            重连，功能正确但首屏多一轮 RTT。按 6 条算常驻约 186KB，改之前
+            先用 esp_get_free_heap_size() 确认余量；同时注意 lwIP 侧
+            CONFIG_LWIP_MAX_ACTIVE_TCP 要够（还要含 TIME_WAIT 的残留 pcb）。
+
+    config MYTLS_MAX_HANDSHAKE_CONNS
+        int "允许同时握手的连接数上限"
         range 1 8
         default 3
         help
-            同时持有 ssl_context 的最大连接数过大时，受内存限制，后续的握手将失败
 
-    config TLS_MAX_CONNECTIONS
-        int "同时存活的 TLS 连接总数上限（含已握手完成的）"
+            同一时刻允许几条连接处于「握手中」。用计数信号量实现，握手成功、
+            连接关闭、对象析构三处归还槽位。
+
+            该值不能超过 MYTLS_MAX_CONNECTIONS ！！！
+            否则多出来的槽位永远用不满。应当比最大连接数要小，例如总数 6、本项 3。
+
+            受内存限制，调大会更容易触发 MBEDTLS_ERR_SSL_ALLOC_FAILED (-0x008D)：
+            握手期 mbedTLS 还要额外分配证书链验证、ECDHE 密钥交换和 PSA 会话
+            对象，这部分是瞬态的，只在这几百毫秒内存在。
+
+    config MYTLS_DECRYPT_BUFFER_SIZE
+        int "解密明文缓冲区大小（Kb/每条）"
         range 1 8
-        default 3
+        default 2
         help
-            握手槽位只约束'握手中'的并发，握手成功即释放；而每条连接常驻的
-            ssl_context(IN 16K + OUT 4K) + rx + tx 约 28KB，浏览器一次会开 6 条
-            不限总数可能会把堆打穿（表现为 ring buffer init failed / -0x008D）
-
-    config TLS_RX_CAPACITY
-        int "TLS RX 环形缓冲大小"
-        range 4096 10240
-        default 4096
-        help
-            TLS RX 环形缓冲大小，与 mbedTLS 的 IN/OUT_CONTENT_LEN 无关
+            每条 TLS 连接独占的一份解密缓冲。
     
-    config TLS_TX_CAPACITY
-        int "TLS TX 环形缓冲大小"
-        range 4096 10240
-        default 4096
+    config MYTLS_MAX_TX_CHUNKS
+        int "每条连接最多允许的发送块数"
+        range 4 16
+        default 8
         help
-            TLS TX 环形缓冲大小，与 mbedTLS 的 IN/OUT_CONTENT_LEN 无关
+            每条连接的明文待发块数上限。
+            待发队列里每一块是"一次 Append 传入的一段连续内存"，块数用完即视为队列满。
+            与 CONFIG_MYTLS_TX_BUFFER_SIZE（字节容量）是两个正交的上限：
+            - 字节容量约束的是 copy 通道能囤多少数据
+            - 块数约束的是"能同时挂多少块"（nocopy 不占字节，只占一个块位）
+            
+    config MYTLS_TX_BUFFER_SIZE
+        int "待加密数据缓冲区大小（Kb/每条）"
+        range 1 10
+        default 2
+        help
+            每条 TLS 连接独占的一份明文Copy待加密缓冲。握手未完成、正在 ssl_read、
+            或上一次还没发完时，TlsConnection::Append 把明文先压进这里，
+            再由 TlsRecordEngine::FlushPendingPlain 逐 512B 交给 mbedtls_ssl_write
+            加密发出（原名 DrainTxLocked，拆分后归记录层）。
+
+            下限 4096 不能再降：Append 对这份缓冲是「全有或全无」，剩余空间
+            装不下本次调用就直接返回 false，一个字节都不缓存；而 webserver
+            侧每片是 1024B，缓冲太小会出现「偶发整片丢弃」。
+
+            默认 4096 与 AsyncWebServer::enableTls() 的 tx_capacity 默认值
+            一致。注意：该接口只要传了非 0 值就会覆盖本项，传 0 才由本项决定。
+
+            这里存的是明文，与 mbedTLS 的 IN/OUT_CONTENT_LEN 无关。
+            想省内存可以先降到 4096，每条连接省 4KB。
+
+    config MYTLS_SECRET_BUFFER_SIZE
+        int "密文发送环大小（字节/每条）"
+        range 2048 5760
+        default 4608
+        help
+            这是 BIO 出口的密文待发环，也是整条发送链上唯一的所有权转移点：
+            TlsRecordEngine::BioSend 把 mbedTLS 产出的密文拷进这里，返回
+            「已接管」的长度，mbedTLS 随即可以复用 ssl_.out_buf 写下一条记录。
+
+            环里的数据以 nocopy 方式交给 SendPool，必须等对端 ACK 之后才能回收
+            （lwIP 要求 dataptr 背后的内存在 ACK 前不得改变）。所以它不是水库，
+            容量只需覆盖「一条记录 + 一次提交」，与业务响应大小无关。
+
+            下限推导：CONFIG_MBEDTLS_SSL_OUT_CONTENT_LEN=4096 时，一条记录的
+            密文约 4117 字节（5 记录头 + 4096 + 16 AEAD tag）。取 4096+512=4608
+            是为了让一条记录能整体过手；若配成 4096，差的 21 字节会让每条记录
+            都被拆成两次提交。
+
+            上限推导：CONFIG_LWIP_TCP_SND_BUF_DEFAULT=5760 是在途数据的天花板
+            （min(发送缓冲, 对端窗口)）。环再大也没有吞吐收益，只是让密文多躺
+            一会儿，白占内存。调整 OUT_CONTENT_LEN 时本项必须同步跟进。
 
     config PRINT_MYTLS_DEBUG_INFO
-        bool "打印My TLS组件调试信息"
+        bool "打印TLS的调试信息"
         default y
+        help
+            控制两条连接级 INFO 日志：Accept 时的「TLS handshake start」和
+            握手完成时的「handshake ok」（同时给出 wall 与 ssl 两段耗时，
+            两者差得多说明卡在 BIO 往返，差得近说明卡在 mbedTLS 算力）。
+
+            一次页面加载约 6 条，压测时容易把真正的问题淹掉，量产建议关闭。
+            只影响 INFO 的打印量，不影响 LastError()，也不影响 W/E 级日志。
+
 endmenu

@@ -1,10 +1,13 @@
-file(GLOB SOURCES
-    src/*.cc
-)
-
+# 显式列出，不用 file(GLOB)：IDF 预扫描阶段带 CONFIGURE_DEPENDS 的 GLOB 会报
+# "invalid for script and find package modes"；不带的则新增 .cc 不进构建，
+# 症状是链接期 undefined reference。
 idf_component_register(
     SRCS
-        ${SOURCES}
+        "src/my_tls.cc"
+        "src/tls_alert.cc"
+        "src/tls_RecordEngine.cc"
+        "src/TlsTransport.cc"   # TlsConnection → net::ITransport 适配器
+        "src/TlsClientStage.cc" # TLS 客户端握手 → AsyncClient 的第二阶段
     INCLUDE_DIRS
         "include"
     EMBED_TXTFILES
