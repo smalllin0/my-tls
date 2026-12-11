@@ -219,9 +219,9 @@ public:
         // 1. 尝试并入队尾的 copy 块
         if (count_ > 0) {
             Chunk& tail = slots_[(head_ + count_ - 1) % kMaxChunks];
-            // a) 块内数据在 ring_ 里（即 copy 块）
-            // b) 没有挂回调（挂了说明调用方在等这块完成，不能悄悄延长）
-            // c) 环里还装得下，且合并后该块不会绕回自身
+            // 1) 块内数据在 ring_ 里（即 copy 块）
+            // 2) 没有挂回调（挂了说明调用方在等这块完成，不能悄悄延长）
+            // 3) 环里还装得下，且合并后该块不会绕回自身
             //    （块长超过容量就等于圆弧自己压自己，(data,len) 再也描述不了它）
             if (ring_.IsInRing(tail.data) && 
                 tail.cb == nullptr &&

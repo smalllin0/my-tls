@@ -28,7 +28,6 @@
 // =============================================================
 
 #include "my_tls.h"
-
 #include "esp_log.h"
 #include "esp_timer.h"
 

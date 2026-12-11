@@ -18,9 +18,7 @@ class AsyncConnection;
 class TlsRecordEngine {
 public:
     /// @brief 记录层向宿主（TlsConnection）上报事件的出口
-    /// @note 构造期注入一次，之后只读，因此不需要锁保护。
-    ///       这里不放任何业务语义：session 只说"握手完了/有明文/出错了/关了"，
-    ///       至于要调哪个回调、要不要还名额，全部由 TlsConnection 决定。
+    /// @note 构造期次一注入
     struct Events {
         /// @brief 传递给回调的上下文（TlsConnection*)
         void* ctx{nullptr};  
@@ -53,34 +51,13 @@ public:
     /// @brief 绑定事件处理接口，完成上报功能
     void BindEvents(const Events& events) { events_ = events; }
     bool Init(AsyncConnection* tcp, mbedtls_ssl_config* conf, size_t tx_cap);
-
-    /// @brief 设置对端名字（客户端用：SNI + 证书名校验）
-    /// @note 必须在 Init 之后、首次握手之前调用；mbedTLS 会自己留一份拷贝，
-    ///       调用方传完就可以不管这块内存了。
-    /// @note 服务端不调（对端名字由客户端发 SNI，服务端要不要认是另一件事）。
     bool SetHostname(const char* host);
     void MarkHandshakeStart();
 
-    // ---------------- 上层调用接口（调用方必须已持有 Mtx()）----------------
-    /// @brief 明文入队 / 直写 mbedTLS
-    /// @param flags TCP_WRITE_FLAG_COPY = 拷一份再返回；不带该位即 nocopy
-    /// @param cb    可选。块被整块消费（或关闭时丢弃）后回调，用于通知
-    ///              "那段内存归你了"。nocopy 且不需要通知时传 nullptr
-    /// @param ctx   回调上下文
-    /// @note nocopy 只由 flags 判定，cb 允许为空 —— flash 静态区、常驻缓冲
-    ///       这类数据本来就不需要"何时可复用"的通知。
-    ///       nocopy 的约定完全落在调用方身上：数据在被整块消费之前不得改写
-    ///       或释放；不传 cb 就等于放弃"发完了"这个信号，只能靠调用方自己
-    ///       保证生命周期足够长。
-    ///       大文件（> OUT_CONTENT_LEN）走 nocopy 时，只有第一条记录会被
-    ///       mbedtls_ssl_write 拷进 out_buf，剩余部分只登记指针，不进环。
-    bool Append(const void* data, size_t len, uint8_t flags = 0,
-                TlsChunkDoneCb cb = nullptr, void* ctx = nullptr);
-    /// @brief 把 tx_ring_ 里积压的明文继续加密送出去（原 DrainTxLocked）
+
+    bool Append(const void* data, size_t len, uint8_t flags = 0, TlsChunkDoneCb cb = nullptr, void* ctx = nullptr);
     void FlushPendingPlain();
     void ReclaimSecRing();
-
-    /// @brief 推进一次状态机：握手 -> 解密 -> 续发，末尾统一刷 ACK（原 DriveLocked）
     void Pump();
     void Shutdown();
 
@@ -92,14 +69,13 @@ public:
 
     size_t FlushTcp();
 
-    /// @brief 全库唯一一把锁，TlsConnection 借用它保护回调表
+    /// @brief 全库唯一一把锁，保护回调表
     std::recursive_mutex& Mtx() { return mtx_; }
 
 private:
     static int BioSend(void* ctx, const unsigned char* buf, size_t len);
     static int BioRecv(void* ctx, unsigned char* buf, size_t len);
 
-    /// @brief Pump 的正文：不含 FlushAck（原 DriveCore）
     void PumpCore();
     size_t SubmitSecRing();
     void ReportFatal(int mbedtls_err, const char* stage);

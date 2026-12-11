@@ -4,7 +4,6 @@
 // 展开结果在头文件里就固化了。所以它不能放在函数里、也不能放在别的 TU。
 //
 // 只做一件事：把 mbedtls_ssl_context 的 in_fatal_alert_type 读出来。
-// 具体理由见 tls_alert.h 顶部。
 
 #define MBEDTLS_ALLOW_PRIVATE_ACCESS
 

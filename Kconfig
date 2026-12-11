@@ -64,18 +64,19 @@ menu "MyTLS 组件配置"
         help
             每条 TLS 连接独占的一份明文Copy待加密缓冲。握手未完成、正在 ssl_read、
             或上一次还没发完时，TlsConnection::Append 把明文先压进这里，
-            再由 TlsRecordEngine::FlushPendingPlain 逐 512B 交给 mbedtls_ssl_write
+            再由 TlsRecordEngine::FlushPendingPlain 逐段交给 mbedtls_ssl_write
             加密发出（原名 DrainTxLocked，拆分后归记录层）。
 
-            下限 4096 不能再降：Append 对这份缓冲是「全有或全无」，剩余空间
-            装不下本次调用就直接返回 false，一个字节都不缓存；而 webserver
-            侧每片是 1024B，缓冲太小会出现「偶发整片丢弃」。
+            代码层面的下限是 512 字节（tls_common.h 的 kMinTxCapacity），
+            但 copy 入队是「全有或全无」：剩余空间装不下本次调用就返回 false，
+            一个字节都不缓存。AsyncWebServer 侧每片是 1024B，所以实际至少
+            要留 1KB；默认 2KB 可容纳两片。继续调小前请确认调用点没有更大的
+            copy 块，否则会偶发整片被拒。
 
-            默认 4096 与 AsyncWebServer::enableTls() 的 tx_capacity 默认值
-            一致。注意：该接口只要传了非 0 值就会覆盖本项，传 0 才由本项决定。
+            本项单位是 KB，默认 2 即 2048 字节。AsyncWebServer::EnableTls()
+            的 tx_capacity 默认值是 0，表示沿用本项；传非 0 字节数才会覆盖。
 
             这里存的是明文，与 mbedTLS 的 IN/OUT_CONTENT_LEN 无关。
-            想省内存可以先降到 4096，每条连接省 4KB。
 
     config MYTLS_SECRET_BUFFER_SIZE
         int "密文发送环大小（字节/每条）"

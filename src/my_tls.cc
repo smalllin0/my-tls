@@ -28,6 +28,11 @@
 
 #define TAG "MyTls"
 
+// Kconfig 的 help 已写明"握手并发上限不能超过总连接上限"，这里用编译期检查落实，
+// 避免配错后多出来的握手槽位永远用满不了却没人察觉。
+static_assert(CONFIG_MYTLS_MAX_HANDSHAKE_CONNS <= CONFIG_MYTLS_MAX_CONNECTIONS,
+              "MYTLS_MAX_HANDSHAKE_CONNS must not exceed MYTLS_MAX_CONNECTIONS");
+
 // ------------------------------------------------------------
 // 全局错误串定义（声明见 tls_common.h）
 // ------------------------------------------------------------

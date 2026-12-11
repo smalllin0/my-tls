@@ -7,7 +7,7 @@
 #include "lwip/err.h"   
 
 
-// 注意它仍然是全局的：并发连接下 LastError() 只能保证"不是垃圾"，
+// 全局！！！：并发连接下 LastError() 只能保证"不是垃圾"，
 // 不保证是本连接的错误。
 extern char last_error_info[64];
 

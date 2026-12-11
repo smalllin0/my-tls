@@ -1,19 +1,5 @@
-// 本版关键特性（沿用原实现，未改动行为）：
-//   1. 握手并发由信号量严格限流，TLS 峰值约 46KB，避免 -0x008D
-//   2. 接收走 kPull 直读 pbuf，没有接收环，ACK 由"数据被取走"驱动
-//   3. close_notify 通过 send_when_closed_ 临时放行
-//   4. in_ssl_read_ 标志防止 OnData 回调里 Append 重入 ssl_write
-//   5. BioSend 分片，避免大记录被 AsyncConnection::Append 全有或全无卡死
-//   6. FlushPendingPlain 区分 WANT_WRITE 与真实错误
-//   7. 握手完成后先续发再通知业务，保证应用层字节序
-//   8. 引用计数延迟销毁（在 TlsConnection 侧），绝不 delete 正在被
-//      mbedTLS 栈使用的对象
-
-
 #include "tls_RecordEngine.h"
 #include "AsyncConnection.h"
-// AsyncConnection::Append 的 apiflags 沿用 lwIP 的 TCP_WRITE_FLAG_* 语义，
-// 本文件要判 TCP_WRITE_FLAG_COPY，故需显式引入（不能靠 AsyncConnection.h 传递）
 #include "lwip/tcp.h"
 #include "tls_alert.h"
 #include <algorithm>
@@ -43,7 +29,8 @@ TlsRecordEngine::~TlsRecordEngine()
 /// @param conf    TlsServer::Impl 里的共享 SSL 配置模板
 /// @param tx_cap  明文待发环容量
 /// @return 任一步失败返回 false，此时本对象不可用，直接销毁即可
-bool TlsRecordEngine::Init(AsyncConnection* tcp, mbedtls_ssl_config* conf, size_t tx_cap) {
+bool TlsRecordEngine::Init(AsyncConnection* tcp, mbedtls_ssl_config* conf, size_t tx_cap) 
+{
     if (!tcp || !conf) return false;
     tcp_ = tcp;
 
@@ -87,7 +74,8 @@ bool TlsRecordEngine::Init(AsyncConnection* tcp, mbedtls_ssl_config* conf, size_
 }
 
 /// @brief 记录握手计时起点时间
-void TlsRecordEngine::MarkHandshakeStart() {
+void TlsRecordEngine::MarkHandshakeStart() 
+{
     handshake_begin_us_ = esp_timer_get_time();
 }
 
@@ -95,7 +83,8 @@ void TlsRecordEngine::MarkHandshakeStart() {
 /// @note 这里是客户端与服务器唯一"签名字节流"无关的差别 —— 名字只影响
 ///       握手内容，不影响之后的记录层。
 /// @note mbedTLS 内部会 mbedtls_calloc 一份拷贝，所以传进来的指针用完即可弃。
-bool TlsRecordEngine::SetHostname(const char* host) {
+bool TlsRecordEngine::SetHostname(const char* host) 
+{
     if (!host || host[0] == '\0') return true;   // 不设 = 不发 SNI、不校验名字
     const int ret = mbedtls_ssl_set_hostname(&ssl_, host);
     if (ret != 0) {
@@ -112,7 +101,8 @@ bool TlsRecordEngine::SetHostname(const char* host) {
 /// @brief BIO 写回调：把密文拷进发送环，再由发送环喂给 TCP
 /// @return 本次真正"接管"的字节数；一个字节都没接住时返回 WANT_WRITE
 /// @note - 拷进密文发送环里的字节数
-int TlsRecordEngine::BioSend(void* ctx, const unsigned char* buf, size_t len) {
+int TlsRecordEngine::BioSend(void* ctx, const unsigned char* buf, size_t len) 
+{
     auto* self = static_cast<TlsRecordEngine*>(ctx);
     if (!self || !self->tcp_) return MBEDTLS_ERR_SSL_WANT_WRITE;
     if (self->closed_.load() && !self->send_when_closed_) return MBEDTLS_ERR_SSL_WANT_WRITE;
@@ -133,7 +123,8 @@ int TlsRecordEngine::BioSend(void* ctx, const unsigned char* buf, size_t len) {
 /// @note 提交成功只代表进了 SendPool 队列，不代表对端收到：
 ///       这段区间在 ReclaimSecRing() 之前不能覆盖，
 ///       由 sec_inflight_ 记录"已提交未确认"的长度。
-size_t TlsRecordEngine::SubmitSecRing() {
+size_t TlsRecordEngine::SubmitSecRing() 
+{
     if (!tcp_) return 0;
 
     size_t submitted = 0;
@@ -154,7 +145,8 @@ size_t TlsRecordEngine::SubmitSecRing() {
 }
 
 /// @brief 释放密文环已成功发送数据
-void TlsRecordEngine::ReclaimSecRing() {
+void TlsRecordEngine::ReclaimSecRing() 
+{
     if (sec_inflight_ == 0) return;
     tx_sec_ring_.Drop(sec_inflight_);
     sec_inflight_ = 0;
@@ -166,7 +158,8 @@ void TlsRecordEngine::ReclaimSecRing() {
 /// @param buf 目标缓冲区
 /// @param len 计划读取的字节数
 /// @return 实际读取字节数，无数据时按要求返回 MBEDTLS_ERR_SSL_WANT_READ
-int TlsRecordEngine::BioRecv(void* ctx, unsigned char* buf, size_t len) {
+int TlsRecordEngine::BioRecv(void* ctx, unsigned char* buf, size_t len) 
+{
     auto* self = static_cast<TlsRecordEngine*>(ctx);
     if (!self || !self->tcp_) return MBEDTLS_ERR_SSL_WANT_READ;
     const size_t got = self->tcp_->Read(buf, len);
@@ -190,8 +183,8 @@ int TlsRecordEngine::BioRecv(void* ctx, unsigned char* buf, size_t len) {
 ///       调用方自己确定生命周期足够长）。
 ///       大文件走 nocopy 时，只有第一条记录需要拷进 mbedTLS 的 out_buf
 ///       （那是 copy-in 契约，消不掉），剩余几十 KB 只登记指针。
-bool TlsRecordEngine::Append(const void* data, size_t len, uint8_t flags,
-                             TlsChunkDoneCb cb, void* ctx) {
+bool TlsRecordEngine::Append(const void* data, size_t len, uint8_t flags, TlsChunkDoneCb cb, void* ctx) 
+{
     if (closed_.load()) return false;
     if (!data || len == 0) return false;
 
@@ -234,7 +227,8 @@ bool TlsRecordEngine::Append(const void* data, size_t len, uint8_t flags,
 }
 
 /// @brief 将明文数据推入mbedTLS中进行加密
-void TlsRecordEngine::FlushPendingPlain() {
+void TlsRecordEngine::FlushPendingPlain() 
+{
     while (!tx_ring_.Empty() && !closed_.load()) {
         void* data = nullptr;
         size_t   len  = 0;
@@ -255,9 +249,10 @@ void TlsRecordEngine::FlushPendingPlain() {
 }
 
 /// @brief 把发送环里滞留的密文推给 Lwip；无连接时返回 0
-/// @return 本次新提交进 SendPool 的字节数（0 表示环里没有待提交的内容）
+/// @return 本次实际写入 lwIP 的字节数（与 net::ITransport::Flush 的语义一致）
 /// @note 提交数为 0 时直接返回，不调 tcp_->Flush()。
-size_t TlsRecordEngine::FlushTcp() {
+size_t TlsRecordEngine::FlushTcp() 
+{
     if (!tcp_) return 0;
     const size_t submitted = SubmitSecRing();
     if (submitted == 0) return 0;
@@ -268,17 +263,18 @@ size_t TlsRecordEngine::FlushTcp() {
 // 状态推进
 // ============================================================
 
-/// @brief 一次推进（握手 / 解密 / 发送续传）
+/// @brief 推动一次（握手 / 解密 / 发送续传）
 /// @note 所有内部返回路径都落回这里，统一刷一次 ACK。
-void TlsRecordEngine::Pump() {
+void TlsRecordEngine::Pump() 
+{
     PumpCore();
-
     // 注意FlushAck是条件刷新，窗口过半才真正执行
     if (tcp_ && !closed_.load()) tcp_->FlushAck();
 }
 
 /// @brief 推进 TLS 握手、解密
-void TlsRecordEngine::PumpCore() {
+void TlsRecordEngine::PumpCore() 
+{
     if (closed_.load()) return;
 
     // ---------------- 握手 ----------------
@@ -347,7 +343,8 @@ void TlsRecordEngine::PumpCore() {
 /// @note 完成： 1.分别打印日志信息
 /// @note       2. 上报on_fatal
 /// @note       3. 关闭
-void TlsRecordEngine::ReportFatal(int mbedtls_err, const char* stage) {
+void TlsRecordEngine::ReportFatal(int mbedtls_err, const char* stage) 
+{
     if (closed_.load()) return;
 
     const int64_t wall_ms = (esp_timer_get_time() - handshake_begin_us_) / 1000;
@@ -417,7 +414,8 @@ void TlsRecordEngine::ReportFatal(int mbedtls_err, const char* stage) {
 }
 
 /// @brief 关闭底层 TCP
-void TlsRecordEngine::Shutdown() {
+void TlsRecordEngine::Shutdown() 
+{
     if (closed_.exchange(true)) return;
 
     // 关闭立即归还握手槽位：排队中的连接可以开始握手

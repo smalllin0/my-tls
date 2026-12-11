@@ -1,63 +1,13 @@
 #ifndef MY_TLS_H_
 #define MY_TLS_H_
 
-// ============================================================
-// my_tls —— 面向 ESP-IDF / mbedTLS 4.x(PSA) 的 TLS 服务端门面
-// ------------------------------------------------------------
-// 本文件是**契约层**：只写"调用方需要知道的东西"。
-// 实现细节（内存模型、kPull 接收路径、两道闸门的实现方式）分别写在
-// tls_RecordEngine.h 与 tls_impl.h 顶部，改实现不会让这里的注释过期。
-//
-// ------------------------------------------------------------
-// 对象关系
-// ------------------------------------------------------------
-//   TlsServer::Impl  --1:N-->  TlsConnection  --1:1-->  TlsRecordEngine
-//        控制面                   连接句柄                 记录层引擎
-//        (证书/配额)          (生命周期+回调表)         (ssl/BIO/收发环)
-//
-// ------------------------------------------------------------
-// 线程模型与生命周期
-// ------------------------------------------------------------
-//   - 所有 mbedTLS 调用发生在 MyBackground 线程。
-//   - 公开方法内部用 recursive_mutex 串行化，并配合原子引用计数，
-//     从其他线程调用 Append/Close 是安全的。
-//   - 对象销毁只会发生在最后一个退出公开方法的线程里。
-//
-// ------------------------------------------------------------
-// 使用流程
-// ------------------------------------------------------------
-//   1. TlsServerConfig cfg;
-//      cfg.cert_pem = ...; cfg.key_pem = ...;
-//      TlsServer::GetInstance().Begin(cfg);
-//   2. 裸 TCP accept 后：
-//        TlsConnection* tls = TlsServer::GetInstance().Accept(raw);
-//        if (!tls) { raw->Close(); return; }
-//   3. 注册业务回调（OnData / OnHandshake / OnClose / OnTlsError）。
-//   4. 发送：tls->Append(...) + tls->Flush()
-//   5. 结束时 tls->Close()；auto_release=true 时对象由框架回收。
-//
-// ------------------------------------------------------------
-// 重要约束
-// ------------------------------------------------------------
-//   - OnData/OnHandshake 回调里可以调用 Append/Close；Append 在
-//     mbedtls_ssl_read 栈内会被延迟到读循环结束后统一加密发送。
-//   - 是否 nocopy 只看 Append 的 flags：不带 TCP_WRITE_FLAG_COPY 即 nocopy，
-//     Append 只登记指针，数据在被整块消费之前归本对象引用，调用方不得改写；
-//     带 COPY 则 Append 返回后调用方可以立即复用缓冲。
-//   - CompeleteCb 可选，语义是"本次 append 的那段内存已经不再被我引用"，
-//     粒度是**一次 Append 调用**，不是 TCP 段，也不是"对端已收到"。
-//     nocopy 不传 cb 时，调用方须自行保证那块内存活到发送完成。
-//   - 销毁只能走 Release()，禁止直接 delete（见 Release 的声明注释）。
-//   - End() 调用前必须确保所有 TlsConnection 已关闭，否则会删除
-//     信号量造成 UAF。
-// ============================================================
 
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include "AsyncConnection.h"
-#include "ITransport.h"      // net::StageSink / net::StageFn（客户端第二阶段）
+#include "ITransport.h"      
 
 /* ---- 默认 TLS 证书 ---- */
 // 签发给：IP: 192.168.4.1
@@ -72,30 +22,18 @@ class TlsConnection;
 namespace net {
 
 /// @brief 把已握手的 TlsConnection 包装成通用字节流接口（net::ITransport）
-///
-/// 上层（HTTP / WS 会话）只认 ITransport，不需要知道具体适配器类。
-/// @param tls 不接管所有权：析构时调用 tls->Release()（内部引用计数，
-///            可能正处在读写回调栈内，不能直接 delete）
-/// @param tcp 不接管所有权，用于取对端地址与"连接已回收"通知
-/// @return 由调用方 delete
-/// @note 服务端 / 客户端共用这一个包装：适配器不知道自己是哪一端，
-///       两端在交付之后本来就没有区别。
 ITransport* WrapTls(TlsConnection* tls, AsyncConnection* tcp);
 
 }  // namespace net
 
-// ------------------------------------------------------------
-// 服务端配置
-// ------------------------------------------------------------
+/// @brief TLS 服务端配置
 struct TlsServerConfig {
     const char* cert_pem{nullptr};
     const char* key_pem{nullptr};
     size_t      tx_capacity{0};   // 0 表示沿用 CONFIG_MYTLS_TX_BUFFER_SIZE
 };
 
-// ------------------------------------------------------------
-// TlsServer —— 全局唯一的 TLS 控制面
-// ------------------------------------------------------------
+/// @brief TLS 服务端(唯一的 TLS 控制面)
 class TlsServer {
 public:
     static TlsServer& GetInstance();
@@ -125,9 +63,6 @@ private:
     Impl* impl_;
 };
 
-// ------------------------------------------------------------
-// 客户端配置
-// ------------------------------------------------------------
 /// @brief 客户端一次性配置（Begin 之后可以连任意多条）
 struct TlsClientConfig {
     /// @brief 用来校验对端的 CA（PEM，可以拼接多张）
@@ -147,13 +82,7 @@ struct TlsClientConfig {
     size_t      tx_capacity{0};   // 0 表示沿用 CONFIG_MYTLS_TX_BUFFER_SIZE
 };
 
-// ------------------------------------------------------------
-// TlsClient —— 客户端控制面
-// ------------------------------------------------------------
-// 与服务端对称：Begin 解析 CA/证书，Attach 把一条已建链的裸 TCP 升级上来。
-// 两端的 TlsConnection / TlsRecordEngine / ITransport 适配器完全共用，
-// 差别只在 ssl config 的角色、有没有自己的证书、要不要 hostname。
-// ============================================================
+/// @brief 客户端控制面
 class TlsClient {
 public:
     static TlsClient& GetInstance();
@@ -213,6 +142,8 @@ private:
 //   自动回收是把 TlsConnection::Release 挂到 TCP 的 OnRelease 上，而那个槽
 //   只有一个位置。这里必须自己接住"连接没了"这件事 —— 否则握手中途被
 //   End 掉就没人知道，stage 里的指针也会变成野的。所以自己装钩子、自己 Release。
+
+/// @brief TLS 客户端建连阶段
 class TlsClientStage {
 public:
     /// @brief 握手超时（秒），默认 15；0 = 不设超时（不建议）
@@ -243,16 +174,7 @@ private:
     bool             reported_{false};
 };
 
-// ============================================================
-// TlsConnection —— 一条 TLS 连接的句柄（集成面）
-// ------------------------------------------------------------
-// 它只回答四个问题：
-//   1. 谁能用它         -> 公开 API + 内部线程安全外壳
-//   2. 它活着时谁在用它 -> refs_ 引用计数（Aliver）
-//   3. 它死了要通知谁   -> 6 组业务回调表
-//   4. 占的名额谁还     -> HandshakePermit / ConnQuota（RAII）
-// 真正的字节收发与状态机全在 TlsRecordEngine 里。
-// ============================================================
+/// @brief TLS 连接句柄（集成面）
 class TlsConnection {
 public:
     using HandshakeCb = void (*)(void* arg, TlsConnection* tls);
