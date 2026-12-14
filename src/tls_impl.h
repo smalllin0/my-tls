@@ -64,14 +64,17 @@ struct TlsServer::Impl : TlsCore {};
 
 /// @brief TLS 客户端实现
 struct TlsClient::Impl : TlsCore {
-    /// @brief SNI 与"校验哪个名字"。拷贝着存：调用方传进来的多半是字面量，
+    /// @brief **默认** SNI / 校验名。拷贝着存：调用方传进来的多半是字面量，
     ///        但没理由假设它一定长期有效。
-    /// @note 长度取 128：一个 IP 字面量最长 45（IPv6），一个域名最长 253，
-    ///       不过 ESP 这类设备连的都是短域名，超了直接报错而不是截断。
-    static constexpr size_t kHostMax = 128;
+    /// @note 单条连接的覆盖值不存这里——它随 Attach 的 hostname 参数直接
+    ///       交给该连接的 mbedtls_ssl_context，所以多域名互不影响。
+    ///       长度上限见 my_tls.h 的 kTlsHostMax（128）：IPv6 字面量最长 45，
+    ///       域名最长 253，设备连的都是短域名，超了直接报错而不是截断。
+    static constexpr size_t kHostMax = kTlsHostMax;
     char hostname[kHostMax]{};
-    bool verify{true};       // 是否校验证书链 + 名字
-    bool use_bundle{false};  // CA 来自 IDF 内置证书包
+    bool verify{true};             // 是否校验证书链 + 名字
+    bool require_hostname{true};   // verify 时是否强制每条连接都有名字
+    bool use_bundle{false};        // CA 来自 IDF 内置证书包
 };
 
 #endif  // _MY_TLS_IMPL_H_

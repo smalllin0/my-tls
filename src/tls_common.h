@@ -9,7 +9,9 @@
 
 // 全局！！！：并发连接下 LastError() 只能保证"不是垃圾"，
 // 不保证是本连接的错误。
-extern char last_error_info[64];
+// 长度 160：错误串里有中文（UTF-8 每字 3 字节）与 mbedtls 十六进制码，
+// 64 字节会让 -Wformat-truncation 直接报错，诊断信息也被砍半。
+extern char last_error_info[160];
 
 /// @brief 把 stage 与 mbedtls 返回码格式化为 "stage (mbedtls -0xXXXX)" 写入 last_error_info
 void SetLastError(const char* stage, int mbedtls_ret);

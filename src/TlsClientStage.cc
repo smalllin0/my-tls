@@ -31,11 +31,43 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 
+#include <cstring>
+
 #define TAG "TlsClientStage"
 
 // ============================================================
 // 入口：由 AsyncClient::OnConnected 调用（后台线程）
 // ============================================================
+
+/// @brief 设置这条连接自己的 hostname（SNI + 证书名校验）
+/// @note 拷贝存：调用方的字符串生命周期不受约束。
+///       空串/ nullptr 的语义只在 Run 里解释，这里不判断。
+bool TlsClientStage::SetHostname(const char* hostname)
+{
+    if (!hostname) {
+        // nullptr = 撤销覆盖，回到 TlsClient::Begin 的默认值
+        host_[0] = '\0';
+        has_host_ = false;
+        host_overflow_ = false;
+        return true;
+    }
+
+    const size_t n = strlen(hostname);
+    if (n >= kTlsHostMax) {
+        // 不静默截断：截断后校验的是另一个名字，属于最难查的一类故障
+        ESP_LOGE(TAG, "hostname 太长（%u >= %u），这条连接会被拒绝",
+                 static_cast<unsigned>(n), static_cast<unsigned>(kTlsHostMax));
+        host_[0] = '\0';
+        has_host_ = false;
+        host_overflow_ = true;
+        return false;
+    }
+
+    memcpy(host_, hostname, n + 1);
+    has_host_ = true;      // 注意 "" 也算"设过了"：表示这条连接明确不要名字
+    host_overflow_ = false;
+    return true;
+}
 
 void TlsClientStage::Run(void* ctx, AsyncConnection* conn, const net::StageSink& sink)
 {
@@ -50,8 +82,19 @@ void TlsClientStage::Run(void* ctx, AsyncConnection* conn, const net::StageSink&
         return;
     }
 
+    // SetHostname 给过超长串：这时宁可让本条失败，也不要拿默认名字去握手
+    // ——那会因为"名字不对"报一个完全无关的证书错误。
+    if (self->host_overflow_) {
+        ESP_LOGE(TAG, "hostname 非法（超长），拒绝连接");
+        if (sink.failed) sink.failed(sink.ctx, ERR_VAL);
+        return;
+    }
+
+    // 没设过覆盖值 = nullptr（用 TlsClient 的默认值）；设过（含显式 ""）= 用它
+    const char* host = self->has_host_ ? self->host_ : nullptr;
+
     // auto_release=false：把 Release 的时机留在自己手上（见 OnTcpRelease）
-    TlsConnection* tls = TlsClient::GetInstance().Attach(conn, /*auto_release=*/false);
+    TlsConnection* tls = TlsClient::GetInstance().Attach(conn, /*auto_release=*/false, host);
     if (!tls) {
         ESP_LOGE(TAG, "TLS 升级失败：%s", TlsClient::GetInstance().LastError());
         if (sink.failed) sink.failed(sink.ctx, ERR_MEM);

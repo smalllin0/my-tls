@@ -51,6 +51,7 @@ public:
     /// @brief 绑定事件处理接口，完成上报功能
     void BindEvents(const Events& events) { events_ = events; }
     bool Init(AsyncConnection* tcp, mbedtls_ssl_config* conf, size_t tx_cap);
+    /// @brief 设置对端名字（SNI + 证书名校验）；nullptr = 服务端不设，"" = 客户端显式不验名字
     bool SetHostname(const char* host);
     void MarkHandshakeStart();
 

@@ -36,7 +36,7 @@ static_assert(CONFIG_MYTLS_MAX_HANDSHAKE_CONNS <= CONFIG_MYTLS_MAX_CONNECTIONS,
 // ------------------------------------------------------------
 // 全局错误串定义（声明见 tls_common.h）
 // ------------------------------------------------------------
-char last_error_info[64] = "ok";
+char last_error_info[160] = "ok";
 
 /// @brief 保存错误信息至last_error_info
 /// @param stage 错误发生阶段
@@ -215,16 +215,29 @@ TlsClient::~TlsClient() {
 ///         3. 名字（SNI + 校验名）先拷进 Impl，Attach 时再交给每个连接。
 bool TlsClient::Begin(const TlsClientConfig& cfg) {
     if (!impl_) return false;
-    if (impl_->ready) return true;
+    if (impl_->ready) {
+        // Begin 是幂等的：模板/CA/闸门都已就绪，再传一份不同的**默认**名字
+        // 不会生效。多域名走 Attach 的第三个参数或 TlsClientStage::SetHostname，
+        // 这里只提醒一句，免得"改了配置却没反应"变成静默失败。
+        const char* want = cfg.hostname ? cfg.hostname : "";
+        if (strcmp(want, impl_->hostname) != 0) {
+            ESP_LOGW(TAG, "Begin 已生效，默认 hostname 保持 \"%s\"（新值 \"%s\" 被忽略）；"
+                          "多域名请用 Attach(conn, auto_release, hostname)",
+                     impl_->hostname[0] ? impl_->hostname : "(none)",
+                     want[0] ? want : "(none)");
+        }
+        return true;
+    }
 
-    // ---- 名字先拷下来 ----
+    // ---- 默认名字先拷下来 ----
     // 不存调用方的指针：那个字符串多半是字面量，但没理由这么假设。
+    // 这里存的是**默认值**，单条连接可以在 Attach 时覆盖。
     if (cfg.hostname && cfg.hostname[0] != '\0') {
         const size_t n = strlen(cfg.hostname);
-        if (n >= Impl::kHostMax) {
+        if (n >= kTlsHostMax) {
             snprintf(last_error_info, sizeof(last_error_info),
                      "hostname too long (%u), max %u",
-                     static_cast<unsigned>(n), static_cast<unsigned>(Impl::kHostMax - 1));
+                     static_cast<unsigned>(n), static_cast<unsigned>(kTlsHostMax - 1));
             ESP_LOGE(TAG, "%s", last_error_info);
             return false;
         }
@@ -264,8 +277,15 @@ bool TlsClient::Begin(const TlsClientConfig& cfg) {
     }
 
     impl_->verify     = cfg.verify;
+    impl_->require_hostname = cfg.require_hostname;
     // verify=false 时连 CA 都不必挂：证书拿到了也不会去验
     impl_->use_bundle = cfg.verify && (cfg.ca_pem == nullptr) && cfg.use_crt_bundle;
+
+    // 没有默认名字不算错（多域名下常常就是这样），但要让调用方知道
+    // "每条连接都必须在 Attach/SetHostname 里自带名字"。
+    if (cfg.verify && cfg.require_hostname && impl_->hostname[0] == '\0') {
+        ESP_LOGI(TAG, "未设默认 hostname：每条连接需在 Attach/SetHostname 里自带域名");
+    }
 
     // ---- 校验对端的根 ----
     int ret = 0;
@@ -323,20 +343,107 @@ bool TlsClient::Begin(const TlsClientConfig& cfg) {
 
     impl_->ready = true;
 
-    ESP_LOGI(TAG, "TLS client ready (verify=%d, ca=%s, sni=%s, tx=%u, maxHandshake=%d)",
+    ESP_LOGI(TAG, "TLS client ready (verify=%d, require_hostname=%d, ca=%s, sni=%s, tx=%u, maxHandshake=%d)",
              cfg.verify ? 1 : 0,
+             cfg.require_hostname ? 1 : 0,
              cfg.ca_pem ? "pem" : (impl_->use_bundle ? "bundle" : "none"),
-             impl_->hostname[0] ? impl_->hostname : "(none)",
+             impl_->hostname[0] ? impl_->hostname : "(per-connection)",
              static_cast<unsigned>(impl_->tx_capacity),
              CONFIG_MYTLS_MAX_HANDSHAKE_CONNS);
     return true;
 }
 
 /// @brief 把已建链的裸 TCP 升级为 TLS 客户端
-/// @note 只是把客户端的 core 与名字转发给两端共用的装配入口
-TlsConnection* TlsClient::Attach(AsyncConnection* conn, bool auto_release) {
-    if (!impl_ || !impl_->ready || !conn) return nullptr;
-    return TlsConnection::Create(*impl_, conn, auto_release, impl_->hostname);
+/// @param hostname nullptr = 用 Begin 的默认值；"" = 这条连接显式不带名字
+/// @note 多域名的核心就在这里：名字最终落在**这条连接自己的**
+///       mbedtls_ssl_context 上（mbedtls_ssl_set_hostname），而 ssl_config
+///       模板、CA 链、握手闸门仍是全进程共享。所以 a.com 与 b.org 可以
+///       同时握手、同时收发，互不干扰。
+TlsConnection* TlsClient::Attach(AsyncConnection* conn, bool auto_release,
+                                 const char* hostname) {
+    if (!impl_ || !impl_->ready) {
+        snprintf(last_error_info, sizeof(last_error_info), "TlsClient 未 Begin");
+        return nullptr;
+    }
+    if (!conn) return nullptr;
+
+    // 没传就用默认；传了空串表示"这条连接明确不要名字"
+    const char* name = hostname ? hostname : impl_->hostname;
+    const bool  has_name = name && name[0] != '\0';
+
+    if (has_name && strlen(name) >= kTlsHostMax) {
+        snprintf(last_error_info, sizeof(last_error_info),
+                 "hostname too long (%u), max %u",
+                 static_cast<unsigned>(strlen(name)), static_cast<unsigned>(kTlsHostMax - 1));
+        ESP_LOGE(TAG, "%s", last_error_info);
+        return nullptr;
+    }
+
+    // mbedTLS 4.x：VERIFY_REQUIRED 的客户端如果从未 set_hostname，握手必失败
+    // （CERTIFICATE_VERIFICATION_WITHOUT_HOSTNAME）。与其在握手中途报一个
+    // 难懂的套件错误，不如在这里直接拒掉，并说清"缺什么"。
+    if (impl_->verify && impl_->require_hostname && !has_name) {
+        snprintf(last_error_info, sizeof(last_error_info),
+                 "verify=on 需要 hostname（Begin 默认值或 Attach 传入）");
+        ESP_LOGE(TAG, "%s", last_error_info);
+        return nullptr;
+    }
+    if (impl_->verify && !has_name) {
+        ESP_LOGW(TAG, "verify=on 但这条连接没有 hostname：只验链，不验名字");
+    }
+
+    // 传 ""（而非 nullptr）给 Create：表示"客户端、显式无名字"，
+    // 由记录层补一次 set_hostname(NULL)，满足 mbedTLS 的前置条件。
+    return TlsConnection::Create(*impl_, conn, auto_release, name ? name : "");
+}
+
+/// @brief 追加一张 CA（PEM 可拼接多张）
+bool TlsClient::AddCa(const char* ca_pem) {
+    if (!impl_ || !impl_->ready) {
+        snprintf(last_error_info, sizeof(last_error_info), "TlsClient 未 Begin");
+        return false;
+    }
+    if (!ca_pem) {
+        snprintf(last_error_info, sizeof(last_error_info), "ca_pem 为空");
+        return false;
+    }
+    if (!impl_->verify) {
+        snprintf(last_error_info, sizeof(last_error_info),
+                 "verify=off，CA 不会被用到");
+        return false;
+    }
+    if (impl_->use_bundle) {
+        // 证书包走的是 f_vrfy 回调，ca_chain 根本没人看；混两套信任源
+        // 需要 mbedtls 的 CA callback，这里不做。给出可执行的替代方案。
+        snprintf(last_error_info, sizeof(last_error_info),
+                 "正在用 IDF 证书包，无法追加自建 CA；请把根证书拼进 Begin 的 ca_pem 并关掉 use_crt_bundle");
+        ESP_LOGE(TAG, "%s", last_error_info);
+        return false;
+    }
+    // CA 链被所有连接共享：有连接在跑时链正在被遍历，改它就是数据竞争。
+    // 与其加一把锁把每次握手都串起来，不如把窗口限定在"还没开始握手"。
+    if (impl_->live_conns.load(std::memory_order_relaxed) != 0) {
+        snprintf(last_error_info, sizeof(last_error_info),
+                 "已有 TLS 连接在跑，不能再改 CA 链（live=%u）",
+                 static_cast<unsigned>(impl_->live_conns.load(std::memory_order_relaxed)));
+        ESP_LOGE(TAG, "%s", last_error_info);
+        return false;
+    }
+
+    const int ret = mbedtls_x509_crt_parse(&impl_->ca_chain,
+                                           reinterpret_cast<const unsigned char*>(ca_pem),
+                                           strlen(ca_pem) + 1);
+    if (ret < 0) {
+        SetLastError("x509_crt_parse(ca+)", ret);
+        return false;
+    }
+    if (ret > 0) {
+        // >0 = 有 ret 张解析失败、其余已加进链；不致命，但要让人看见
+        ESP_LOGW(TAG, "追加 CA：%d 张解析失败，其余已加入", ret);
+    }
+    // 链头地址不变（parse 往表尾追加），重设一次只是让意图明确
+    mbedtls_ssl_conf_ca_chain(&impl_->ssl_conf, &impl_->ca_chain, nullptr);
+    return true;
 }
 
 /// @brief 释放客户端控制面（CA、配置模板、握手信号量）
@@ -394,7 +501,10 @@ bool TlsConnection::Setup(mbedtls_ssl_config* conf, const char* hostname) {
     if (!record_engine_->Init(tcp_, conf, tx_cap_)) return false;
 
     // 名字要在首次握手之前设：客户端不发 SNI、也没法校验
-    // "证书是不是发给这个域的"。服务端不设（hostname == nullptr）。
+    // "证书是不是发给这个域的"。服务端传 nullptr，走"完全不碰"的分支。
+    // 空串（客户端显式不要名字）由记录层补一次 set_hostname(NULL)：
+    // mbedTLS 4.x 客户端在 VERIFY_REQUIRED 下必须有这一次调用，否则握手
+    // 直接以 CERTIFICATE_VERIFICATION_WITHOUT_HOSTNAME 失败。
     return record_engine_->SetHostname(hostname);
 }
 
@@ -737,8 +847,11 @@ TlsConnection* TlsConnection::Create(TlsCore& core, AsyncConnection* conn,
 
 
     if (CONFIG_PRINT_MYTLS_DEBUG_INFO) {
-        ESP_LOGI(TAG, "TLS handshake start, port=%u, heap=%u, largest=%u",
+        // 多域名下这条日志是排查"证书名不对"的第一现场：同一个模板、
+        // 不同连接各自带了什么名字，一眼就能对上。
+        ESP_LOGI(TAG, "TLS handshake start, port=%u, sni=%s, heap=%u, largest=%u",
                  static_cast<unsigned>(conn->GetRemotePort()),
+                 (hostname && hostname[0]) ? hostname : "(none)",
                  static_cast<unsigned>(esp_get_free_heap_size()),
                  static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)));
     }

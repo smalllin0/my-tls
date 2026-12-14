@@ -3,7 +3,7 @@ menu "MyTLS 组件配置"
     config MYTLS_MAX_CONNECTIONS
         int "同时存活的 TLS 连接数上限(含握手中)"
         range 1 10
-        default 4
+        default 6
         help
             同一时刻允许存在几条 TLS 连接，含已握手完成、正在收发数据的。
             每条约占 31KB 常驻，只在连接析构时归还，所以它约束的是内存占用

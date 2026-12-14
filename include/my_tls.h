@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include "AsyncClient.h"      // AsyncTlsClient 的组合成员；顺带带来 AsyncConnection / ITransport
 #include "AsyncConnection.h"
 #include "ITransport.h"      
 
@@ -63,7 +64,12 @@ private:
     Impl* impl_;
 };
 
-/// @brief 客户端一次性配置（Begin 之后可以连任意多条）
+/// @brief 单个 hostname（域名或 IP 字面量）的长度上限，含结尾 '\0'
+/// @note IPv6 字面量最长 45 字节、域名最长 253；设备连的都是短域名，
+///       超限直接报错而不是静默截断（截断后校验的是另一个名字，更难查）。
+static constexpr size_t kTlsHostMax = 128;
+
+/// @brief 客户端一次性配置（Begin 之后可以连任意多条、任意多个域名）
 struct TlsClientConfig {
     /// @brief 用来校验对端的 CA（PEM，可以拼接多张）
     /// @note 为空时看 use_crt_bundle：默认走 IDF 内置根证书包，
@@ -74,9 +80,19 @@ struct TlsClientConfig {
     /// @brief mTLS：客户端证书与私钥，两个都给才生效
     const char* cert_pem{nullptr};
     const char* key_pem{nullptr};
-    /// @brief SNI + "证书是不是发给这个名字"用的名字（域名或 IP 字面量）
-    /// @note 可以为空：不发 SNI、也不校验名字，但只要 verify 打开链还是要验。
+    /// @brief **默认** hostname（SNI + "证书是不是发给这个名字"），域名或 IP 字面量
+    /// @note 这是默认值而不是唯一值：TlsClient::Attach 的第三个参数、以及
+    ///       TlsClientStage::SetHostname 都能给**单条连接**另指一个名字，
+    ///       所以一个进程里可以同时连 a.example.com 和 b.example.org。
+    ///       为空表示"没有默认名字"，此时每条连接必须自带 hostname。
     const char* hostname{nullptr};
+    /// @brief verify=true 时是否要求每条连接都有 hostname
+    /// @note mbedTLS 4.x 客户端在 VERIFY_REQUIRED 下若从未调用过
+    ///       mbedtls_ssl_set_hostname()，握手会直接失败
+    ///       （CERTIFICATE_VERIFICATION_WITHOUT_HOSTNAME）。置 false 表示
+    ///       "只验链、不验名字"——内部会显式 set_hostname(NULL) 打开这条路径，
+    ///       仅用于调试或对端证书没有 SAN 的场景；产品里应为 true。
+    bool        require_hostname{true};
     /// @brief 是否校验对端证书链（含名字）。false = 谁都能冒充，只用于调试
     bool        verify{true};
     size_t      tx_capacity{0};   // 0 表示沿用 CONFIG_MYTLS_TX_BUFFER_SIZE
@@ -90,16 +106,37 @@ public:
     /// @brief 解析 CA/证书、创建客户端配置模板与握手闸门。失败可重试
     bool Begin(const TlsClientConfig& cfg);
 
-    /// @brief 把已建链的裸 TCP 升级为 TLS **客户端**
+    /// @brief 把已建链的裸 TCP 升级为 TLS **客户端**（用 Begin 的默认 hostname）
     /// @param conn 已建链（state = k_Established）的明文连接
     /// @param auto_release true：连接被回收时顺带 Release 掉这个 TlsConnection；
     ///        false：由调用方保证最终调一次 Release()（TlsClientStage 用这个，
     ///        因为它要在"连接没了"时先做自己的收尾）
-    /// @return nullptr 表示没占上资源（连接数/握手并发到顶、内存不足），
-    ///         调用方应直接 conn->Close()，原因看 LastError()
+    /// @param hostname 这条连接专属的 SNI / 证书名：
+    ///        - nullptr（默认）→ 沿用 Begin 里的默认 hostname；
+    ///        - ""            → 这条连接**不带名字**（只在 verify=false 或
+    ///                          require_hostname=false 时允许）；
+    ///        - 其他          → 用它覆盖默认值，长度须 < kTlsHostMax。
+    /// @return nullptr 表示没占上资源（连接数/握手并发到顶、内存不足、
+    ///         hostname 缺失或超长），调用方应直接 conn->Close()，
+    ///         原因看 LastError()
     /// @note 返回即"握手已发起"，但推进它靠底层 TCP 的事件（OnRxWake /
     ///       OnDrain），所以调用方必须让连接处于正常扫描状态。
-    TlsConnection* Attach(AsyncConnection* conn, bool auto_release = true);
+    ///       hostname 存在这条连接自己的 ssl 上下文里（不是共享的 ssl_config），
+    ///       所以不同域名的连接可以并发，互不干扰。
+    TlsConnection* Attach(AsyncConnection* conn, bool auto_release = true,
+                          const char* hostname = nullptr);
+
+    /// @brief 追加一张 CA（PEM；一个 buffer 里可以拼多张，效果相同）
+    /// @param ca_pem PEM 文本
+    /// @return false = 未 Begin / verify=false / 正在用 IDF 证书包 /
+    ///         已有连接在跑 / 解析失败
+    /// @note 用途是"要连的几个域名由不同私有 CA 签发"。必须在 Begin 之后、
+    ///       第一条 Attach 之前调用：CA 链是连接共享的，一旦有连接在握手
+    ///       或收发就不能再改（会与正在遍历链的 mbedTLS 竞争）。
+    ///       用 IDF 内置证书包时（ca_pem 留空 + use_crt_bundle）没有可追加的
+    ///       自建链；要公网 CA + 私有 CA 同时可用，请把公网根证书与自己的 CA
+    ///       一起拼进 Begin 的 ca_pem，并关掉 use_crt_bundle。
+    bool AddCa(const char* ca_pem);
 
     void End();
     const char* LastError() const;
@@ -129,11 +166,20 @@ private:
 //     client.OnFail(...);    // 证书不对 / 超时 / 被关
 //     client.Connect(ip, 443);
 //
+// @note 应用代码一般不用直接碰这个类：AsyncTlsClient（见文件末尾）把
+//       "stage + AsyncClient" 装配成了一个对象。只有需要**运行期**在明文与
+//       TLS 之间切换时（例如 MQTT 的 use_tls），才需要自己持有 stage。
+//       那时务必把 stage 声明在 AsyncClient **之前**（成员反序析构）。
+//
+// 【多域名】hostname 默认取 TlsClient::Begin 里的默认值；要给这条连接换个
+//   名字就 stage.SetHostname("b.example.org")（在 Connect 之前设）。多个
+//   stage 各带自己的名字可以并发，底层共用同一份 ssl 配置模板。
+//
 // 【它替你处理的四件事】
 //   1. 握手成功 -> WrapTls -> sink.ready()；
 //   2. 握手失败（对端 alert、本端校验不过）-> sink.failed(ERR_ABRT)，
 //      具体 mbedTLS 原因看日志与 TlsClient::LastError()；
-//   3. 握手超时（默认 15s，靠连接的 tcp_poll 打点，粒度 CONFIG_ASYNC_POLL_TIME）
+//   3. 握手超时（默认 15s，靠连接的 tcp_poll 打点，粒度是百毫秒级，不是精确定时器）
 //      -> 关掉连接 + sink.failed(ERR_TIMEOUT)。没有它，对端不回包就会一直挂着；
 //   4. 连接在握手期间被回收（End/Disconnect/RST）-> 归还 TlsConnection，
 //      并在"还没报过"时补一次 sink.failed(ERR_CLSD)。
@@ -149,6 +195,21 @@ public:
     /// @brief 握手超时（秒），默认 15；0 = 不设超时（不建议）
     /// @note 只管握手阶段；交付之后由上层自己的 SetRxTimeout 说了算。
     void SetHandshakeTimeout(uint16_t seconds) { hs_timeout_s_ = seconds; }
+
+    /// @brief 这条连接用的 hostname（SNI + 证书名校验），覆盖 Begin 的默认值
+    /// @param hostname nullptr = 回到"用默认值"；"" = 这条连接不带名字
+    /// @return false 只有一种情况：长度 >= kTlsHostMax（此时不会改已有设置，
+    ///         Run 会因为 host_overflow_ 直接报 ERR_VAL）
+    /// @note 在 Connect() 之前调用；拷贝存，调用方不必保活字符串。
+    bool SetHostname(const char* hostname);
+
+    /// @brief 当前生效的 hostname 覆盖值
+    /// @return "" 有可能是"从未设置"，也有可能是"显式不带名字"，
+    ///         要区分请看 HasHostnameOverride()
+    const char* Hostname() const { return host_; }
+
+    /// @brief 是否设过覆盖值（含显式设成 ""）
+    bool HasHostnameOverride() const { return has_host_; }
 
     /// @brief 是否还有一条连接没交出去（握手中，或失败后等 TCP 回收）
     /// @note 真值期间 Run 会拒绝新的连接 —— 上一轮的 TlsConnection 还没归还。
@@ -172,6 +233,82 @@ private:
     int64_t          deadline_ms_{0};   // 毫秒单调时基，不随 32 位计数回绕
     uint16_t         hs_timeout_s_{15};
     bool             reported_{false};
+
+    // ---- 多域名：这条连接自己的 SNI / 校验名 ----
+    // 三种状态必须分开：从未设置（用 TlsClient 默认）、显式 ""（这条连接
+    // 不带名字）、显式 "host"。只看 host_[0] 会把后两者混成一个。
+    char             host_[kTlsHostMax]{};
+    bool             has_host_{false};        // 设过覆盖值（含显式 ""）
+    bool             host_overflow_{false};   // SetHostname 给了超长串，Run 直接拒绝
+};
+
+// ------------------------------------------------------------
+// AsyncTlsClient —— 一条 TLS 客户端连接
+// ------------------------------------------------------------
+// 连一条 TLS 应该长的样子：和 AsyncClient 完全同构，只多一个域名。
+//
+//     static AsyncTlsClient cli("api.example.com");   // 一个对象 = 一条连接
+//     cli.OnReady([](void*, net::ITransport* t){ ... }, nullptr);  // 握手完成，可收发
+//     cli.OnFail ([](void*, err_t e){ ... }, nullptr);             // 证书/超时/被关
+//     cli.Connect("93.184.216.34", 443);                           // 此刻才发起
+//
+// 【与 AsyncClient 的差别只有两处】
+//   1. 多一个域名（构造参数）：既是 SNI，也是"证书是不是发给这个名字"；
+//   2. OnReady 晚一点到 —— 要等握手完成；握手期的失败走 OnFail，不会先给
+//      一条假的 Ready（原因见上面 TlsClientStage 那段）。
+//
+// 【前置条件】
+//   TlsClient::GetInstance().Begin(cfg) 必须先成功（解析 CA、建配置模板）。
+//   Begin 是进程级控制面；本类只管"每条连接"。
+//
+// 【一次一条】
+//   和 AsyncClient 一样，一个对象一条连接。要并发连两个域名就建两个对象，
+//   它们共享 Begin 的 CA 与模板，hostname 各带各的，互不干扰。
+//
+// 【为什么调用方不需要再关心生命周期】
+//   内部就是 TlsClientStage + AsyncClient 两个成员：handshake_ 声明在前，
+//   反序析构时它活到 client_ 结束之后 —— "ctx 必须比 AsyncClient 活得久"
+//   这条约束由成员顺序保证，不靠注释提醒。
+class AsyncTlsClient {
+public:
+    /// @brief 构造一条 TLS 连接（此时还不发起）
+    /// @param hostname SNI + 证书名校验用的名字（域名或 IP 字面量）：
+    ///        nullptr（默认）= 沿用 Begin 的默认值；"" = 这条连接显式不带名字
+    ///        （仅 verify=false / require_hostname=false 时可用）；
+    ///        长度须 < kTlsHostMax，否则 Connect() 直接返回 false。
+    /// @param handshake_timeout_s 握手超时（秒），默认 15；0 = 不设（不建议）
+    explicit AsyncTlsClient(const char* hostname = nullptr,
+                            uint16_t handshake_timeout_s = 15);
+    ~AsyncTlsClient();
+
+    AsyncTlsClient(const AsyncTlsClient&)            = delete;
+    AsyncTlsClient& operator=(const AsyncTlsClient&) = delete;
+
+    /// @brief 握手完成、字节流可用（此后拿到的 ITransport 才是真能收发的）
+    void OnReady(ClientReadyCb cb, void* ctx = nullptr) { client_.OnReady(cb, ctx); }
+    /// @brief 建立阶段失败：SYN 被拒 / 证书不过 / 握手超时 / 中途被关
+    void OnFail(ClientFailCb cb, void* ctx = nullptr)   { client_.OnFail(cb, ctx); }
+
+    /// @brief 关闭 Nagle（必须在 Connect 之前）
+    void SetNoDelay(bool on) { client_.SetNoDelay(on); }
+    /// @brief 握手超时（秒），0 = 不设。构造之后仍可改
+    void SetHandshakeTimeout(uint16_t seconds) { handshake_.SetHandshakeTimeout(seconds); }
+
+    /// @brief 发起连接；false = 本地就没发出去（hostname 超长 / 已在连接中 / 参数非法）
+    bool Connect(const ip_addr_t& addr, uint16_t port);
+    bool Connect(const char* ip, uint16_t port);
+    void Disconnect();
+    void End();
+
+    bool IsConnecting() const { return client_.IsConnecting(); }
+    /// @brief 是否还有一条握手中的连接没交付（此时发起下一条会被拒）
+    bool IsBusy() const { return handshake_.IsBusy(); }
+
+private:
+    // 声明顺序即生命周期：handshake_ 必须先构造、后析构于 client_。
+    TlsClientStage handshake_;
+    AsyncClient    client_;
+    bool           host_ok_{true};   // 构造时 hostname 超长 -> false，Connect 直接拒
 };
 
 /// @brief TLS 连接句柄（集成面）
@@ -221,7 +358,10 @@ private:
 
     /// @brief 两端唯一的装配入口：占名额、建记录层、挂 lwIP 钩子、切 kPull
     /// @param core     服务端或客户端的 TlsCore（ssl 配置模板 + 额度）
-    /// @param hostname 仅客户端用：SNI 与证书名校验；服务端传 nullptr
+    /// @param hostname 仅客户端用：SNI 与证书名校验；服务端传 nullptr。
+    ///                 客户端传 ""（非 nullptr）表示"显式不校验名字"——
+    ///                 mbedTLS 4.x 要求至少调用一次 set_hostname，才会放行
+    ///                 VERIFY_REQUIRED 下的"无名字校验"。
     /// @return nullptr = 没占上资源（见 LastError），调用方应直接 conn->Close()
     /// @note 服务端 TlsServer::Accept 与客户端 TlsClient::Attach 都只是转发到这里，
     ///       两端在这之后的差别只剩"ssl config 是谁的"。

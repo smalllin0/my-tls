@@ -80,13 +80,20 @@ void TlsRecordEngine::MarkHandshakeStart()
 }
 
 /// @brief 设置对端名字：SNI 与证书里的 CN/SAN 都拿它比
+/// @param host nullptr = 服务端 / 不需要名字，完全不碰；"" = 客户端显式不校验名字
 /// @note 这里是客户端与服务器唯一"签名字节流"无关的差别 —— 名字只影响
 ///       握手内容，不影响之后的记录层。
 /// @note mbedTLS 内部会 mbedtls_calloc 一份拷贝，所以传进来的指针用完即可弃。
+/// @note 为什么空串要真的调一次 mbedtls_ssl_set_hostname(ssl, nullptr)：
+///       mbedTLS 4.x 的 get_hostname_for_verification() 在客户端 +
+///       VERIFY_REQUIRED 下，若从未调用过 set_hostname 会直接返回
+///       CERTIFICATE_VERIFICATION_WITHOUT_HOSTNAME；显式传 NULL 只清名字、
+///       置"已调用"标志，才允许"只验链、不验名字"。
 bool TlsRecordEngine::SetHostname(const char* host) 
 {
-    if (!host || host[0] == '\0') return true;   // 不设 = 不发 SNI、不校验名字
-    const int ret = mbedtls_ssl_set_hostname(&ssl_, host);
+    if (!host) return true;   // 服务端：不设
+    const char* name = host[0] ? host : nullptr;
+    const int ret = mbedtls_ssl_set_hostname(&ssl_, name);
     if (ret != 0) {
         SetLastError("ssl_set_hostname", ret);
         return false;

@@ -8,6 +8,7 @@ idf_component_register(
         "src/tls_RecordEngine.cc"
         "src/TlsTransport.cc"   # TlsConnection → net::ITransport 适配器
         "src/TlsClientStage.cc" # TLS 客户端握手 → AsyncClient 的第二阶段
+        "src/AsyncTlsClient.cc" # 一条 TLS 连接的门面（stage + AsyncClient 装配）
     INCLUDE_DIRS
         "include"
     EMBED_TXTFILES
