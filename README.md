@@ -9,10 +9,10 @@ AsyncServer / AsyncClient
       │  OnAccept(conn) / Connect() 建链完成
       ▼
 TlsServer::Accept(conn, auto_release)      TlsClient::Attach(conn, auto_release, host)
-      │  ① 占「连接总数」与「握手并发」两道路闸门（非阻塞，满了直接返回 nullptr）
-      │  ② 建记录层：ssl context + BIO + 明文队列 + 密文环
-      │  ③ 挂 OnRxWake / OnDrain / OnError（auto_release=true 时再挂 OnRelease）
-      │  ④ OnData 清空 → SetRxMode(kPull)
+      │  1. 占「连接总数」与「握手并发」两道路闸门（非阻塞，满了直接返回 nullptr）
+      │  2. 建记录层：ssl context + BIO + 明文队列 + 密文环
+      │  3. 挂 OnRxWake / OnDrain / OnError（auto_release=true 时再挂 OnRelease）
+      │  4. OnData 清空 → SetRxMode(kPull)
       ▼
 mbedTLS 4.x
       │ f_send → tx_sec_ring_ → conn->Append(nocopy) + Flush     （密文，见下）
@@ -22,11 +22,9 @@ TlsConnection::OnData(明文)          ← 直连用法（附录）
 net::WrapTls(tls, conn) → ITransport ← 推荐用法：上层只看见字节流
 ```
 
-**发送侧为什么必须有一个密文环**：mbedTLS 认为 `f_send` 返回即"已送出"，而 lwIP 的 nocopy 要求 dataptr 背后的内存在对端 ACK 之前不得改变。两边对"完成"的定义冲突，这层环就是调和点——`BioSend` 把密文拷进环再返回（所有权转移），环头部在"本连接在发送池里已无未确认 chunk"的 drain 事件上回收。
+​	**发送侧密文环**：mbedTLS 认为 `f_send` 返回即"已送出"，而 lwIP 的 nocopy 要求 dataptr 背后的内存在对端 ACK 之前不得改变。两边对"完成"的定义冲突，这层环就是调和点——`BioSend` 把密文拷进环再返回（所有权转移），环头部在"本连接在发送池里已无未确认 chunk"的 drain 事件上回收。**mbedTLS前的明文环** `tx_ring_`（`ChunkedBuffer`）：`Append` 进来的明文先在这里排队，copy 块拷进环、nocopy 块只登记指针，再由 `FlushPendingPlain` 逐条交给 `mbedtls_ssl_write`。
 
-**环之前还有一层明文队列** `tx_ring_`（`ChunkedBuffer`）：`Append` 进来的明文先在这里排队，copy 块拷进环、nocopy 块只登记指针，再由 `FlushPendingPlain` 逐条交给 `mbedtls_ssl_write`。
-
-**接收侧是 `kPull`**：mbedTLS 自己决定"这时要几个字节"，所以 `Accept` / `Attach` 必须把连接切成 `kPull`——密文留在连接的 pbuf 链上，业务回调退化成门铃 `OnRxWake`，由 BIO 按需 `Read`。
+​	**接收侧是 `kPull`**：mbedTLS 自己决定"这时要几个字节"，所以 `Accept` / `Attach` 必须把连接切成 `kPull`——密文留在连接的 pbuf 链上，业务回调退化成门铃 `OnRxWake`，由 BIO 按需 `Read`。
 
 ## 源文件
 
@@ -50,17 +48,17 @@ net::WrapTls(tls, conn) → ITransport ← 推荐用法：上层只看见字节�
 
 ## 使用示例
 
-组件只做"升级"，所以任何一端都是固定三段：
+>  组件只做"升级"，所以任何一端都是固定三段：
 
-```text
-1. 控制面 Begin      进程一次     解析证书 / 建 ssl 模板 / 握手闸门
-        ↓
-2. 升级连接          每条连接一次   服务端 Accept / 客户端 Attach（AsyncTlsClient 代劳）
-        ↓
-3. 交出字节流        每条连接一次   经 net::ITransport 交给上层
-```
+> ```text
+> 1. 控制面 Begin      进程一次     解析证书 / 建 ssl 模板 / 握手闸门
+>         ↓
+> 2. 升级连接          每条连接一次   服务端 Accept / 客户端 Attach（AsyncTlsClient 代劳）
+>         ↓
+> 3. 交出字节流        每条连接一次   经 net::ITransport 交给上层
+> ```
 
-第 3 段唯一推荐入口是 **`net::ITransport`**。最小闭环：客户端看 `main/tls_client_demo.cc`；服务端看 `my-asyncwebserver` 的 `EnableTls()`；多域名看本文「多域名」一节。
+> 第 3 段唯一推荐入口是 **`net::ITransport`**。服务端参考 `my-asyncwebserver` 的 `EnableTls()`；多域名参考[多域名](## 多域名)一节。
 
 ### 服务端示例
 
@@ -91,7 +89,6 @@ idf_component_register(
 ```cpp
 extern const char cert_pem[] asm("_binary_cert_pem_start");
 extern const char key_pem[]  asm("_binary_key_pem_start");
-// 符号名取 basename：不同组件嵌同名文件会撞符号（都嵌 404.html 时要改名）
 ```
 
 #### 2. 第一段：`TlsServer::Begin`（进程一次）
@@ -225,7 +222,7 @@ t->Flush();
 > ```cpp
 > #include "my_tls.h"
 > 
-> TlsClientConfig cfg;                  // 默认 verify=true + 用 IDF 内置证书包当 CA
+> TlsClientConfig cfg;                  // 默认 verify=true , 用 IDF 内置证书包当 CA
 > cfg.hostname = nullptr;               // 不设默认名：名字跟着每条连接走（多域名的写法）
 > // cfg.ca_pem = my_ca_pem;            // 私有 CA：填了就不走证书包
 > // cfg.cert_pem = my_cert; cfg.key_pem = my_key;   // mTLS 才需要
@@ -380,7 +377,7 @@ void StartBoth()
 ### 共享与不共享
 
 | 资源 | 粒度 |
-|---|---|
+|:-:|:-:|
 | CA 链、`ssl_config` 模板、握手闸门、连接总数上限 | **全进程共享**（`Begin` 一份） |
 | hostname（SNI + 校验名） | **每条连接独立**（ssl context 级） |
 | mTLS 客户端证书（`cert_pem` / `key_pem`） | 全进程共享 |
@@ -400,7 +397,7 @@ TlsClient::GetInstance().AddCa(root_b_pem);   // 追加第二张
 
 **做不到的**：几个域名用**不同的 mTLS 客户端证书**。`ssl_config` 只有一份，`own_cert` 是共享的。真需要就得引入多套控制面，超出当前范围。
 
-### 出错时怎么定位
+### 错误报告
 
 `TlsClient::LastError()` 是**进程级**的最后一条错误串（`last_error_info`），并发失败时会互相覆盖，只能当参考。真正能定位的是一行日志和一个 err：
 
@@ -438,7 +435,7 @@ I (12345) MyTls: TLS handshake start, port=443, sni=api.example.com, heap=..., l
 > | 超过 `handshake_timeout_s` | `OnPoll`（挂在 `tcp_poll`，不另起定时器） | `ERR_TIMEOUT` |
 > | 连接先没了（`End` / `Disconnect` / RST / FIN） | `conn->OnRelease` | `ERR_CLSD` |
 
-​	服务端（走 `TlsTransport`）不挂 `OnTlsError`，握手失败最终只表现为一次 `ClosedCallback`，和"对端正常关闭""接收超时"长得一样。要区分就直连 `TlsConnection`（服务端附录）。
+> 服务端（走 `TlsTransport`）不挂 `OnTlsError`，握手失败最终只表现为一次 `ClosedCallback`，和"对端正常关闭""接收超时"长得一样。要区分就直连 `TlsConnection`（服务端附录）。
 
 ​	`OnFail` 之后没有 transport 需要销毁；`OnReady` 之后连接归 `ITransport` 管，适配器析构时会 `Release()` 掉 `TlsConnection`。
 
