@@ -409,7 +409,7 @@ void TlsRecordEngine::ReportFatal(int mbedtls_err, const char* stage)
                 if (*p == '\n' || *p == '\r') *p = ';';
             }
             snprintf(last_error_info, sizeof(last_error_info),
-                     "证书校验失败(0x%08X)：%s",
+                     "证书校验失败(0x%08X)：%.100s",
                      static_cast<unsigned>(vflags), info);
             ESP_LOGE(TAG, "%s time=%lld", last_error_info,
                      static_cast<long long>(time(nullptr)));
